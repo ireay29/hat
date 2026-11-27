@@ -1,12 +1,12 @@
-# Hat
+# ![Hat — a blue bot trying on three hats](assets/hat-banner.png)
 
-**ハーネス？　そこは帽子でしょ。**
+**A harness? I’d go with a hat.**
 
-Hat は、Claude Code と Codex に渡す指示、Skill、Agent、MCP の設定を「帽子」にまとめる CLI です。プロジェクトで `hat use` を実行すると帽子が替わります。別の帽子を重ねるときは `hat fusion`、好きな一枚を外すときは `hat off` を使います。
+Hat is a CLI for switching between setups for Claude Code and Codex. A *hat* bundles instructions, Skills, agent definitions, and MCP server settings. In any project, switch hats with `hat use`, layer another on top with `hat fusion`, or take one off with `hat off`.
 
-## Hat をインストールする
+## Install Hat on an Apple Silicon Mac
 
-[GitHub Releases](https://github.com/ireay29/hat/releases/tag/v0.1.0) から Apple Silicon Mac 用の `hat-0.1.0-macos-arm64.zip` をダウンロードして展開します。展開先のフォルダで次を実行してください。
+Download and unzip [Hat v0.1.0 for Apple Silicon](https://github.com/ireay29/hat/releases/download/v0.1.0/hat-0.1.0-macos-arm64.zip). From the folder containing the extracted `hat` executable, run these commands.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -15,19 +15,24 @@ export PATH="$HOME/.local/bin:$PATH"
 hat --version
 ```
 
-`hat 0.1.0` と表示されたら準備完了です。新しいターミナルでも `hat` を使うには、上の `export PATH=...` の行をシェルの設定ファイル（zsh なら `~/.zshrc`）に追加します。
+You should see `hat 0.1.0`. To use `hat` in new terminals, add the `export PATH` line above to your shell configuration (`~/.zshrc` for zsh).
 
-## 最初の帽子をかぶる
+## Try on your first hat
 
-最初に、帽子のひな形を作ってこの端末に登録します。登録前に `~/.hat/my-hats/design/instructions/main.md` を編集すると、自分の指示を帽子に入れられます。
+Create a hat named `design`.
 
 ```sh
 hat create design
+```
+
+The template works as is. To give the hat your own instructions, edit `~/.hat/my-hats/design/instructions/main.md`. Then check the hat and register this version on your machine.
+
+```sh
 hat check "$HOME/.hat/my-hats/design"
 hat install "$HOME/.hat/my-hats/design"
 ```
 
-次に、帽子を使いたいプロジェクトのフォルダに移動します。初めてかぶるときは、標準で Claude Code と Codex の両方が対象です。Codex だけで試す場合は、次のように対象を指定します。
+In your terminal, change to the project directory where you want to use the hat. On first use, Hat targets both Claude Code and Codex by default. To try it with Codex alone, preview the changes, apply them, and check the result.
 
 ```sh
 hat use design --runtime codex --dry-run
@@ -35,11 +40,11 @@ hat use design --runtime codex
 hat status
 ```
 
-Codex で新しいチャットを開くと、帽子の指示を読み込めます。外すには、同じプロジェクトで `hat off design` を実行します。取り外し後の指示も新しいチャットで確認してください。
+Start a new Codex chat in that project to pick up the instructions. To take the hat off, run `hat off design` in the same project, then start another new chat.
 
-## ソースからビルドする
+## Build from source
 
-Rust と Cargo のある Mac では、リポジトリのルートでビルドできます。
+With Rust and Cargo installed on your Mac, run these commands from the repository root.
 
 ```sh
 cargo build --release --locked
