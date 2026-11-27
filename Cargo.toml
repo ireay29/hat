@@ -1,0 +1,28 @@
+[package]
+name = "hat"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+getrandom = "0.4"
+libc = "0.2"
+hmac = "0.12"
+tokio = { version = "1", features = ["rt", "process", "io-util", "time", "signal", "macros"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+serde_yaml_ng = "0.10"
+saphyr-parser = "0.4"
+sha2 = "0.10"
+toml = "1"
+toml_edit = { version = "0.25", features = ["serde"] }
+tempfile = "3"
+url = "2"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json"] }
+http-body-util = "0.1"
+sse-stream = "0.2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[features]
+verification-faults = []

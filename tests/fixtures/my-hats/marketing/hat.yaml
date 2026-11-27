@@ -1,0 +1,8 @@
+schema_version: 1
+id: studio/marketing
+version: "1.2.0"
+description: HPの訴求と表記をレビューする
+lifecycle: ready
+runtimes: [claude-code, codex]
+assets:
+  - { from: self, kind: instructions, path: instructions/brand.md }

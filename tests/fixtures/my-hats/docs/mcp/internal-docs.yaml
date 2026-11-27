@@ -1,0 +1,5 @@
+name: internal-docs
+transport: stdio
+command: internal-docs-server
+args: ["--stdio"]
+env_vars: [DOCS_TOKEN]

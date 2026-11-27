@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "selection": {
+    "claude-code": [
+      {
+        "id": "studio/marketing",
+        "version": "1.2.0"
+      }
+    ],
+    "codex": [
+      {
+        "id": "studio/marketing",
+        "version": "1.2.0"
+      }
+    ]
+  },
+  "lock": [
+    {
+      "source": "local",
+      "snapshot": {
+        "id": "studio/marketing",
+        "version": "1.2.0",
+        "manifest_sha256": "2bc53982a8940dae575f8e7b858136e351e0fb138c090e34ed6165e99e4f8b4d",
+        "instruction_sha256": "65104fc26b48527b3c36219cdba375585612de83bc1a1398684b5b60a4e0383c"
+      }
+    }
+  ],
+  "environment_variables": []
+}

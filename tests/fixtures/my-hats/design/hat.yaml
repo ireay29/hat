@@ -1,0 +1,8 @@
+schema_version: 1
+id: studio/design
+version: "2.0.0"
+description: ページのデザインをレビューする
+lifecycle: ready
+runtimes: [claude-code, codex]
+assets:
+  - { from: self, kind: instructions, path: instructions/design.md }

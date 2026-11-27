@@ -1,0 +1,5 @@
+name: reviewer
+description: Review a draft for clarity and consistent wording.
+instructions: |
+  Read the draft and suggest corrections.
+  Quote the original wording and explain each change.

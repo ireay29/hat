@@ -1,0 +1,6 @@
+schema_version: 1
+id: studio/proofreader
+version: "1.0.0"
+runtimes: [claude-code, codex]
+assets:
+  - { from: self, kind: skills, path: skills/proofread }

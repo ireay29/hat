@@ -1,0 +1,6 @@
+schema_version: 1
+id: studio/docs
+version: "1.0.0"
+runtimes: [claude-code, codex]
+assets:
+  - { from: self, kind: mcp, path: mcp/internal-docs.yaml }
