@@ -4,22 +4,49 @@
 
 Hat is a CLI for switching between setups for Claude Code and Codex. A *hat* bundles instructions, Skills, agent definitions, and MCP server settings. In any project, switch hats with `hat use`, layer another on top with `hat fusion`, or take one off with `hat off`.
 
-## Install Hat on an Apple Silicon Mac
+## Installation
 
-Download and unzip [Hat v0.1.0 for Apple Silicon](https://github.com/ireay29/hat/releases/download/v0.1.0/hat-0.1.0-macos-arm64.zip). From the folder containing the extracted `hat` executable, run these commands.
+Hat v0.1.0 has been tested on Apple Silicon Macs. Choose one of the two methods below. Both install `hat` in `~/.local/bin`.
+
+### Download the prebuilt binary
+
+This option uses the command-line tools included with macOS. Run the following commands to download the ZIP from [GitHub Releases](https://github.com/ireay29/hat/releases/tag/v0.1.0) and install the executable.
 
 ```sh
+hat_tmp="$(mktemp -d)"
+curl -fL https://github.com/ireay29/hat/releases/download/v0.1.0/hat-0.1.0-macos-arm64.zip \
+  -o "$hat_tmp/hat.zip"
+unzip -q "$hat_tmp/hat.zip" hat -d "$hat_tmp"
 mkdir -p "$HOME/.local/bin"
-install -m 755 ./hat "$HOME/.local/bin/hat"
+install -m 755 "$hat_tmp/hat" "$HOME/.local/bin/hat"
+```
+
+### Build from source
+
+You'll need Git, a current stable Rust toolchain with Cargo, and the Xcode Command Line Tools on your Mac. From the directory where you want to keep the source, clone the release tag and build the executable.
+
+```sh
+git clone --branch v0.1.0 --depth 1 https://github.com/ireay29/hat.git
+cd hat
+cargo build --release --locked
+mkdir -p "$HOME/.local/bin"
+install -m 755 target/release/hat "$HOME/.local/bin/hat"
+```
+
+### Verify the installation
+
+Make the install directory available in your current shell, then check the version.
+
+```sh
 export PATH="$HOME/.local/bin:$PATH"
 hat --version
 ```
 
-You should see `hat 0.1.0`. To use `hat` in new terminals, add the `export PATH` line above to your shell configuration (`~/.zshrc` for zsh).
+You should see `hat 0.1.0`. If `~/.local/bin` isn't already on your PATH in new terminals, add the `export PATH` line above to your shell configuration (`~/.zshrc` for zsh).
 
-## Try on your first hat
+## Quick start
 
-Create a hat named `design`.
+Create a hat named `design` and try it on in a project.
 
 ```sh
 hat create design
@@ -41,12 +68,3 @@ hat status
 ```
 
 Start a new Codex chat in that project to pick up the instructions. To take the hat off, run `hat off design` in the same project, then start another new chat.
-
-## Build from source
-
-With Rust and Cargo installed on your Mac, run these commands from the repository root.
-
-```sh
-cargo build --release --locked
-./target/release/hat --help
-```
