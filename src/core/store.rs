@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS hats (
     PRIMARY KEY (id, version)
 );
 CREATE TABLE IF NOT EXISTS imports (destination BLOB PRIMARY KEY, source BLOB NOT NULL, relative_path TEXT NOT NULL, fingerprint TEXT NOT NULL, identity TEXT NOT NULL, complete INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS working_files (
+    id TEXT NOT NULL, version TEXT NOT NULL, digest TEXT NOT NULL REFERENCES blobs(digest),
+    PRIMARY KEY (id, version),
+    FOREIGN KEY (id, version) REFERENCES hats(id, version) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS sources (name TEXT PRIMARY KEY, path BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS asset_lists (
     manifest TEXT PRIMARY KEY REFERENCES blobs(digest),

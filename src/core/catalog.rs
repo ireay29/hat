@@ -1,7 +1,10 @@
 mod inspect;
+mod working_copy;
+pub(super) use working_copy::restore;
 pub(super) mod selection;
 pub use inspect::{list, show};
 use selection::Rule;
+use working_copy::WorkingFiles;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use semver::Version;
@@ -228,6 +231,8 @@ struct PreparedHat {
     instruction: Vec<u8>,
     index_bytes: Vec<u8>,
     blobs: BTreeMap<String, Vec<u8>>,
+    working_files: WorkingFiles,
+    instruction_files: BTreeMap<String, Vec<u8>>,
 }
 
 fn prepare(source: &Path) -> Result<PreparedHat> {
@@ -298,6 +303,8 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
         }
         let qualified = assets.iter().any(|a| a.from != "self");
         let mut frozen = Vec::new();
+        let mut working_files = WorkingFiles::default();
+        let mut instruction_files = BTreeMap::new();
         for asset in &assets {
             let shared = roots.get(&asset.from);
             let (asset_root, asset_dir) = shared.map_or((&root, &dir), |((p, d), _)| (p, d));
@@ -321,12 +328,27 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
             if asset.kind == "skills" {
                 let files = super::skills::collect(asset_dir, &asset.path, &mut blobs)?;
                 record(store::digest(&serde_json::to_vec(&files)?));
+                if asset.from == "self" {
+                    working_files.add_skill(&asset.path, &files);
+                }
                 index.insert(key, files);
                 continue;
             }
             let (bytes, resolved_path, executable) =
                 read(asset_root, asset_dir, Path::new(&asset.path))?;
             let hash = store::digest(&bytes);
+            if asset.from == "self" {
+                working_files.insert(
+                    asset.path.clone(),
+                    super::skills::SkillFile {
+                        hash: hash.clone(),
+                        executable,
+                    },
+                );
+                if asset.kind == "instructions" {
+                    instruction_files.insert(hash.clone(), bytes.clone());
+                }
+            }
             let metadata = (&asset.kind, &resolved_path, executable, &hash);
             record(store::digest(&serde_json::to_vec(&metadata)?));
             match asset.kind.as_str() {
@@ -376,6 +398,8 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
             blobs,
             sources,
             material_digest,
+            working_files,
+            instruction_files,
         ))
     };
     let snapshot = collect()?;
@@ -384,7 +408,17 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
             "the manifest or assets changed while being read; retry",
         ));
     }
-    let (instruction, index, agents, servers, blobs, sources, material_digest) = snapshot;
+    let (
+        instruction,
+        index,
+        agents,
+        servers,
+        blobs,
+        sources,
+        material_digest,
+        working_files,
+        instruction_files,
+    ) = snapshot;
     let index_bytes = serde_json::to_vec(&index).map_err(|e| Error::new(5, e.to_string()))?;
     let hat = HatVersion {
         id: manifest.id,
@@ -404,6 +438,8 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
         instruction,
         index_bytes,
         blobs,
+        working_files,
+        instruction_files,
     })
 }
 
@@ -420,13 +456,24 @@ pub fn check(source: &Path) -> Result<HatVersion> {
 }
 
 pub fn install(source: &Path) -> Result<HatVersion> {
+    install_draft(source, None)
+}
+
+pub(crate) fn install_draft(source: &Path, expected_id: Option<&str>) -> Result<HatVersion> {
     let PreparedHat {
         hat,
         manifest_bytes,
         instruction,
         index_bytes,
         blobs,
+        working_files,
+        instruction_files,
     } = prepare(source)?;
+    if expected_id.is_some_and(|id| id != hat.id) {
+        return Err(Error::conflict(
+            "the working directory now contains a different hat",
+        ));
+    }
     let mut store = Store::write(&store::registration_dir()?)?;
     let tx = store
         .conn
@@ -439,21 +486,25 @@ pub fn install(source: &Path) -> Result<HatVersion> {
         )
         .optional()?;
     if let Some((manifest, instruction)) = previous {
+        let different_content = |kind: &str| {
+            Error::conflict(format!(
+                "{}@{} is already installed with different {kind}",
+                hat.id, hat.version
+            ))
+            .with_action(format!(
+                "Set a new version in {} to register the edited hat, then run 'hat install' again.",
+                source.join("hat.yaml").display()
+            ))
+        };
         let previous_assets = registered_assets(&tx, &manifest)?;
         if manifest != hat.manifest_sha256
             || instruction != hat.instruction_sha256
             || previous_assets.list != hat.asset_list_sha256
         {
-            return Err(Error::conflict(format!(
-                "{}@{} is already installed with different content",
-                hat.id, hat.version
-            )));
+            return Err(different_content("content"));
         }
         if !hat.sources.is_empty() && registered_sources(&tx, &manifest)? != hat.sources {
-            return Err(Error::conflict(format!(
-                "{}@{} is already installed with different source content",
-                hat.id, hat.version
-            )));
+            return Err(different_content("source content"));
         }
         if let Some(expected) = &hat.skills_sha256 {
             let stored: Option<String> = tx
@@ -464,34 +515,22 @@ pub fn install(source: &Path) -> Result<HatVersion> {
                 )
                 .optional()?;
             if stored.as_ref() != Some(expected) {
-                return Err(Error::conflict(format!(
-                    "{}@{} is already installed with different Skill content",
-                    hat.id, hat.version
-                )));
+                return Err(different_content("Skill content"));
             }
             store::blob(&tx, expected)?;
         }
         if !hat.agents.is_empty() && agents::registered(&tx, &manifest)? != hat.agents {
-            return Err(Error::conflict(format!(
-                "{}@{} is already installed with different Agent content",
-                hat.id, hat.version
-            )));
+            return Err(different_content("Agent content"));
         }
         if !hat.mcp.is_empty() && registered_mcp(&tx, &manifest)? != hat.mcp {
-            return Err(Error::conflict(format!(
-                "{}@{} is already installed with different MCP content",
-                hat.id, hat.version
-            )));
+            return Err(different_content("MCP content"));
         }
         // Earlier explicit-path installations have only their original pins.
         // After those match, remember the per-asset evidence for later installs.
         if previous_assets.material.is_some()
             && previous_assets.material.as_deref() != hat.material_digest()
         {
-            return Err(Error::conflict(format!(
-                "{}@{} is already installed with different asset content",
-                hat.id, hat.version
-            )));
+            return Err(different_content("asset content"));
         }
         for hash in blobs.keys() {
             store::blob(&tx, hash)?;
@@ -547,6 +586,14 @@ pub fn install(source: &Path) -> Result<HatVersion> {
             hat.asset_list_sha256,
             hat.material_digest()
         ],
+    )?;
+    for bytes in instruction_files.values() {
+        store::put_blob(&tx, bytes)?;
+    }
+    let files = store::put_blob(&tx, &serde_json::to_vec(&working_files)?)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO working_files (id, version, digest) VALUES (?1, ?2, ?3)",
+        params![hat.id, hat.version, files],
     )?;
     record_snapshot(&tx, &hat)?;
     tx.commit()?;
@@ -808,7 +855,7 @@ fn catalog_versions(conn: &Connection, filter_by_id: bool) -> Result<rusqlite::S
     Ok(conn.prepare(&format!("{fields}{source}{filter}"))?)
 }
 
-fn registered_name(name: &str, ids: &BTreeSet<String>) -> Result<String> {
+pub(super) fn registered_name(name: &str, ids: &BTreeSet<String>) -> Result<String> {
     let matches: Vec<_> = ids
         .iter()
         .filter(|id| id.as_str() == name || short_name(id) == name)

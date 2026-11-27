@@ -1,5 +1,7 @@
 #[path = "initial_workflow/asset_selection.rs"]
 mod asset_selection;
+#[path = "initial_workflow/authoring.rs"]
+mod authoring;
 #[path = "initial_workflow/http_check.rs"]
 mod http_check;
 #[path = "initial_workflow/http_mcp.rs"]
@@ -1217,6 +1219,7 @@ fn install_uses_the_registered_snapshot_and_rejects_changes_or_missing_material(
     let original = project.hat_dir.join("instructions/brand.md");
     let bytes = fs::read(&original).unwrap();
     let installed = install(&project);
+    let snapshot_blobs = count(&project, "blobs");
     assert_eq!(
         installed["instruction_sha256"],
         format!("{:x}", Sha256::digest(&bytes))
@@ -1245,7 +1248,7 @@ fn install_uses_the_registered_snapshot_and_rejects_changes_or_missing_material(
     std::os::unix::fs::symlink(project.project_dir.join("AGENTS.md"), &original).unwrap();
     run(&project, &["install", "./my-hats/marketing"], 2);
     assert_eq!(count(&project, "hats"), 1);
-    assert_eq!(count(&project, "blobs"), 2);
+    assert_eq!(count(&project, "blobs"), snapshot_blobs);
 }
 
 #[test]

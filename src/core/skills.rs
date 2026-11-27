@@ -46,7 +46,7 @@ impl Runtime {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct SkillFile {
     pub hash: String,
     pub executable: bool,

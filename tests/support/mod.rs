@@ -102,6 +102,7 @@ impl TestProject {
         let mut command = Command::new(env!("CARGO_BIN_EXE_hat"));
         command
             .current_dir(self.root.path())
+            .env("HOME", self.root.path())
             .env("HAT_DATA_DIR", &self.data_dir)
             .env("CODEX_HOME", self.data_dir.join("codex-home"));
         command

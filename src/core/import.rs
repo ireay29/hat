@@ -1,6 +1,12 @@
 use rusqlite::{OptionalExtension, params};
 mod manifest;
-use std::{collections::BTreeMap, ffi::OsStr, fs, io, os::unix::ffi::OsStrExt, path::Path};
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    fs, io,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 
 use super::{
     Error, Result,
@@ -54,7 +60,41 @@ fn imported_id(dir: &Dir, name: &OsStr, skill: bool) -> io::Result<Option<Id>> {
     })
 }
 
+pub(crate) fn infer_kind(input: &Path) -> Result<&'static str> {
+    let entry = fs::symlink_metadata(input).map_err(|e| Error::io(4, input.display(), e))?;
+    if entry.is_file()
+        && input
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("md"))
+    {
+        return Ok("instruction");
+    }
+    if entry.is_dir() {
+        let skill = input.join("SKILL.md");
+        match fs::symlink_metadata(&skill) {
+            Ok(file) if file.is_file() => return Ok("skill"),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(Error::io(4, skill.display(), e));
+            }
+            _ => {}
+        }
+    }
+    Err(Error::invalid(format!(
+        "cannot infer the import kind for {}: expected a Markdown file or a Skill directory containing SKILL.md",
+        input.display()
+    )))
+}
+
 pub fn import(input: &Path, into: &Path, kind: &str) -> Result<String> {
+    import_into(input, into, kind, false).map(|(path, _)| path)
+}
+
+pub(crate) fn import_into(
+    input: &Path,
+    into: &Path,
+    kind: &str,
+    resolve_name: bool,
+) -> Result<(String, PathBuf)> {
     let (folder, skill) = match kind {
         "skill" => ("skills", true),
         "instruction" | "instructions" => ("instructions", false),
@@ -71,13 +111,37 @@ pub fn import(input: &Path, into: &Path, kind: &str) -> Result<String> {
     let source_dir = Dir::open(&parent).map_err(|e| Error::io(4, parent.display(), e))?;
     let material = collect(&source_dir, name, skill)?;
     let digest = store::digest(&serde_json::to_vec(&material.files)?);
-    let root = fs::canonicalize(into).map_err(|e| Error::io(2, into.display(), e))?;
+    let relative = format!("{folder}/{name}");
+    let target = if resolve_name {
+        super::authoring::Target::resolve(into)?
+    } else {
+        super::authoring::Target::directory(into)
+    };
+    let (destination, expected_id) = target.for_import(|draft| {
+        let raw = fs::read(draft.join("hat.yaml")).map_err(|e| Error::io(4, "hat.yaml", e))?;
+        let edit = manifest::append_asset(&raw, folder, &relative)?;
+        if matches!(edit, manifest::ManifestEdit::Explicit)
+            || draft
+                .join(&relative)
+                .try_exists()
+                .map_err(|e| Error::io(4, &relative, e))?
+        {
+            return Err(Error::conflict(format!(
+                "import destination already exists: {relative}"
+            )));
+        }
+        Ok(())
+    })?;
+    let root = if expected_id.is_some() {
+        destination.clone()
+    } else {
+        fs::canonicalize(&destination).map_err(|e| Error::io(2, destination.display(), e))?
+    };
     if skill && root.starts_with(&source) {
         return Err(Error::invalid(
             "the import destination is inside the source Skill",
         ));
     }
-    let relative = format!("{folder}/{name}");
     let dest = root.join(&relative);
     let io_error = |e| Error::io(6, dest.display(), e);
     let conflict = || {
@@ -93,6 +157,17 @@ pub fn import(input: &Path, into: &Path, kind: &str) -> Result<String> {
         None => None,
         _ => return Err(Error::invalid("hat.yaml must be a regular file")),
     };
+    if let Some(expected) = expected_id.as_deref() {
+        let actual = manifest
+            .as_ref()
+            .map(|f| super::authoring::manifest_id(&f.bytes))
+            .transpose()?;
+        if actual.as_deref() != Some(expected) {
+            return Err(Error::conflict(
+                "the working directory now contains a different hat",
+            ));
+        }
+    }
     let updated = manifest
         .as_ref()
         .map(|f| manifest::append_asset(&f.bytes, folder, &relative))
@@ -173,7 +248,7 @@ pub fn import(input: &Path, into: &Path, kind: &str) -> Result<String> {
     store
         .conn
         .execute("UPDATE imports SET complete=1 WHERE destination=?1", [key])?;
-    Ok(relative)
+    Ok((relative, destination))
 }
 
 fn target_lock_check(root: &Path, dir: &Dir, folder: &str, target: &Dir) -> Result<()> {

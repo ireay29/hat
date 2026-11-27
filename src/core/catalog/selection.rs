@@ -126,6 +126,10 @@ impl TryFrom<RawRule> for Rule {
 }
 
 impl Rule {
+    pub(super) fn local_group_dir(&self) -> Option<&str> {
+        (self.from == "self" && self.is_group()).then_some(&self.kind)
+    }
+
     pub(super) fn is_group(&self) -> bool {
         matches!(self.selection, Selection::All { .. })
     }

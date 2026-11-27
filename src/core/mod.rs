@@ -45,6 +45,7 @@ fn serialize_path<S: serde::Serializer>(
 }
 
 mod agents;
+pub(crate) mod authoring;
 mod catalog;
 pub(crate) mod error;
 pub(crate) mod fsops;
@@ -52,6 +53,7 @@ mod sources;
 pub use sources::add as add_source;
 mod import;
 pub use import::import;
+pub(crate) use import::{import_into, infer_kind};
 mod scaffold;
 mod sharing;
 pub use sharing::export;

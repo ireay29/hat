@@ -7,8 +7,8 @@ fail() {
 }
 
 main() {
-    version=0.1.0
-    zip_sha256=c82c699980b2c74f85619aa3305f3bee4efc350f653a0dd23f2239e331b77611
+    version=0.1.1
+    zip_sha256=b0ae79dc9cf7ed1c46c9b74f30438e42a114181f21f5e2ce032cb10f6c78d68f
     url="https://github.com/ireay29/hat/releases/download/v$version/hat-$version-macos-arm64.zip"
 
     case "$(uname -sm)" in

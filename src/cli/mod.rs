@@ -17,9 +17,9 @@ Usage: hat <COMMAND> [OPTIONS]
 Commands:
   create <NAME>          Create a hat template (use --kind closet for shared parts)
   check <PATH>           Check a local hat definition and its assets
-  import <PATH> --into DIR --kind KIND  Copy a Skill or Markdown instruction
+  import <PATH> --into <NAME|DIR> [--kind KIND]  Add a Markdown instruction or Skill
   source add <NAME> <DIR>  Register a local shared asset directory
-  install <PATH>         Register a local hat
+  install <NAME|DIR>     Register a local hat by name or directory
   deprecate <NAME>@VERSION   Mark an installed version as locally deprecated
   unregister <NAME>@VERSION  Remove a version from the local catalog
   list                   List all installed hats and versions
@@ -254,14 +254,16 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
             let dir = options
                 .into
                 .as_deref()
-                .ok_or_else(|| Error::invalid("import requires --into DIR"))?;
-            let kind = options
-                .kind
-                .as_deref()
-                .and_then(OsStr::to_str)
-                .ok_or_else(|| Error::invalid("import requires --kind skill or instruction"))?;
+                .ok_or_else(|| Error::invalid("import requires --into NAME or DIR"))?;
             report.target = Some(dir.display().to_string());
-            let path = core::import(input, dir, kind)?;
+            let kind = match options.kind.as_deref() {
+                Some(kind) => kind
+                    .to_str()
+                    .ok_or_else(|| Error::invalid("--kind must be skill or instruction"))?,
+                None => core::infer_kind(input)?,
+            };
+            let (path, dir) = core::import_into(input, dir, kind, true)?;
+            report.target = Some(dir.display().to_string());
             if as_json {
                 report.print("import", &json!({"path":path}), None);
             } else {
@@ -419,11 +421,17 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                 .positional
                 .as_deref()
                 .map(std::path::Path::new)
-                .ok_or_else(|| Error::invalid(format!("{verb} requires a hat directory")))?;
+                .ok_or_else(|| {
+                    Error::invalid(if checking {
+                        "check requires a hat directory"
+                    } else {
+                        "install requires a hat name or directory"
+                    })
+                })?;
             let hat = if checking {
                 core::check(source)?
             } else {
-                core::install(source)?
+                core::authoring::Target::resolve(source)?.install()?
             };
             if as_json {
                 report.target = Some(format!("{}@{}", hat.id, hat.version));
