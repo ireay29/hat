@@ -6,7 +6,15 @@ Hat is a CLI for switching between setups for Claude Code and Codex. A *hat* bun
 
 ## Installation
 
-Hat v0.1.0 has been tested on Apple Silicon Macs. Choose one of the two methods below. Both install `hat` in `~/.local/bin`.
+### Quick install on an Apple Silicon Mac
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ireay29/hat/main/install.sh | sh
+```
+
+The [installer](install.sh) downloads the Hat v0.1.0 release, verifies its SHA-256 checksum, and installs `hat` in `~/.local/bin`. If that path already contains another executable, the installer stops. Follow any PATH instructions it prints, then [try on your first hat](#quick-start).
+
+You can also install the release manually or build it from source on your Mac.
 
 ### Download the prebuilt binary
 
