@@ -54,7 +54,7 @@ You should see `hat 0.1.0`. If `~/.local/bin` isn't already on your PATH in new 
 
 ## Quick start
 
-Create a hat named `design` and try it on in a project.
+Create a hat named `design` and try it on in a project. If you already have instructions or Skills you want to reuse, you can [bring an existing harness into Hat](#bring-an-existing-harness-into-hat).
 
 ```sh
 hat create design
@@ -76,3 +76,39 @@ hat status
 ```
 
 Start a new Codex chat in that project to pick up the instructions. To take the hat off, run `hat off design` in the same project, then start another new chat.
+
+## Bring an existing harness into Hat
+
+If your harness already has a `hat.yaml`, run `hat install /path/to/hat-folder` to register it from its current location.
+
+For example, you can build a `review` hat using the instructions from project A and a proofreading Skill from project B. Replace the two source paths below with your own. For the Skill, use the directory containing `SKILL.md`.
+
+```sh
+hat create review
+hat_dir="$HOME/.hat/my-hats/review"
+
+# Replace the starter instructions with your existing AGENTS.md or CLAUDE.md.
+cp "$HOME/projects/project-a/AGENTS.md" "$hat_dir/instructions/main.md"
+
+# Copy the Skill and its supporting files, and add it to the hat's definition.
+hat import "$HOME/projects/project-b/.claude/skills/proofread" --kind skill --into "$hat_dir"
+```
+
+Both source projects keep their original files. To add another Markdown instruction alongside the first, use `hat import /path/to/rules.md --kind instruction --into "$hat_dir"`. For other parts of a harness, see the example Hat definitions for an [Agent](tests/fixtures/my-hats/editor/agents/reviewer.yaml) and an [MCP server](tests/fixtures/my-hats/docs/mcp/internal-docs.yaml).
+
+Check and register the hat, then see which assets it contains. Registration saves a snapshot of the files as they are now.
+
+```sh
+hat check "$hat_dir"
+hat install "$hat_dir"
+hat show local/review
+```
+
+In the project where you want to use those materials, preview and apply the registered hat by name. This example targets Codex.
+
+```sh
+hat use local/review --runtime codex --dry-run
+hat use local/review --runtime codex
+```
+
+If that project already has its own Skill at the same path, the preview reports the conflict and preserves the existing files. After a successful application, open a new Codex chat in the project to use the hat.
