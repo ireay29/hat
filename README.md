@@ -163,3 +163,8 @@ hat sync --from /path/to/share.json
 ```
 
 `--exact` registers the requested number even when another version has identical content. If that number already exists with different material, Hat stops and preserves it. The preview lists the files that applying the shared configuration will add, change, or remove.
+
+## License
+
+Copyright (c) 2026 ireay29. Hat is licensed under the [MIT License](LICENSE).
+Release ZIPs include third-party license notices in `THIRD-PARTY-NOTICES.txt`.

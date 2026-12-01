@@ -25,7 +25,7 @@ main() {
         *) fail 'Usage: sh install.sh [--upgrade]' ;;
     esac
     version=1.0.0
-    zip_sha256=8ab6e1c7610f31f3d3a15736783970655dc988707bfb6fb448a942d4a84e7190
+    zip_sha256=0e1f562b43e9b6f645f06ac7576af45196ba3bf66d4495df90ff186786a76a91
     url="https://github.com/ireay29/hat/releases/download/v$version/hat-$version-macos-arm64.zip"
 
     case "$(uname -sm)" in

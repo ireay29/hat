@@ -57,6 +57,7 @@ def build():
     path = folder / f"hat-{app['version']}-macos-arm64.zip"
     entries = [("hat", 0o755, binary.read_bytes()),
                ("README.md", 0o644, (ROOT / "README.md").read_bytes()),
+               ("LICENSE", 0o644, (ROOT / "LICENSE").read_bytes()),
                ("THIRD-PARTY-NOTICES.txt", 0o644, notices)]
     with tempfile.NamedTemporaryFile(dir=folder) as temp:
         with zipfile.ZipFile(temp, "w") as archive:
