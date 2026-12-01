@@ -12,9 +12,46 @@ is_published_binary() {
     case "${checksum%% *}" in
         975d11d5e957a73884dbc19eb33f802ee7b9210ef13263d048dd6b41d4dfb6d2) return 0 ;; # 0.1.0
         cb955bcfc62f14b7c1b7cb3cfc32e6391be50baf00474a013672285aadf055a5) return 0 ;; # 0.1.1
-        091132e0e1cd7f38bf86dd2d0673a96c76e84352c6c6dae162296deb2dec6210) return 0 ;; # 1.0.0
+        6cb78747181f02b11a2513089f7190ff3bcb3be2f7c176a15f4537935376135a) return 0 ;; # 1.0.0
         *) return 1 ;;
     esac
+}
+
+check_existing_binary() {
+    [ ! -L "$destination" ] && [ -f "$destination" ] && [ -x "$destination" ] ||
+        fail "Expected a regular executable at $destination."
+    cmp -s "$stage/hat" "$destination" && return 0
+    is_published_binary "$destination" ||
+        fail "Unrecognized executable at $destination. Move it aside yourself before installing Hat."
+    [ "$upgrade" = true ] || fail "Use --upgrade to replace the earlier Hat release at $destination."
+}
+
+install_notices() {
+    # The 0.1.x release ZIPs shipped only the dependency notices.
+    case "$version" in
+        0.1.0|0.1.1) set -- THIRD-PARTY-NOTICES.txt ;;
+        *) set -- LICENSE THIRD-PARTY-NOTICES.txt COPYRIGHT-library.html ;;
+    esac
+    for file do
+        unzip -p "$stage/hat.zip" "$file" > "$stage/$file" && [ -s "$stage/$file" ] ||
+            fail "Missing license document $file in the release ZIP."
+    done
+    license_dir="$HOME/.local/share"
+    mkdir -p "$license_dir"
+    for part in hat licenses "$version"; do
+        license_dir="$license_dir/$part"
+        [ ! -L "$license_dir" ] || fail "Expected a directory at $license_dir."
+        mkdir -p "$license_dir"
+    done
+    notice_stage=$(mktemp -d "$license_dir/.hat-notices.XXXXXXXX")
+    for file do
+        cp "$stage/$file" "$notice_stage/$file"
+        if ! ln "$notice_stage/$file" "$license_dir" 2>/dev/null; then
+            [ ! -L "$license_dir/$file" ] && [ -f "$license_dir/$file" ] &&
+                cmp -s "$notice_stage/$file" "$license_dir/$file" ||
+                fail "A different file already exists at $license_dir/$file."
+        fi
+    done
 }
 
 main() {
@@ -25,7 +62,7 @@ main() {
         *) fail 'Usage: sh install.sh [--upgrade]' ;;
     esac
     version=1.0.0
-    zip_sha256=0e1f562b43e9b6f645f06ac7576af45196ba3bf66d4495df90ff186786a76a91
+    zip_sha256=daeffce81d9a9a966a50a12e1831ac69fecaec5bc8c80983d4f651e14a1bc716
     url="https://github.com/ireay29/hat/releases/download/v$version/hat-$version-macos-arm64.zip"
 
     case "$(uname -sm)" in
@@ -41,7 +78,8 @@ main() {
     destination="$bin_dir/hat"
     mkdir -p "$bin_dir"
     stage=$(mktemp -d "$bin_dir/.hat-install.XXXXXXXX")
-    trap 'rm -rf "$stage"' 0
+    notice_stage=
+    trap 'rm -rf "$stage"; if [ -n "$notice_stage" ]; then rm -rf "$notice_stage"; fi' 0
     trap 'exit 1' HUP INT TERM
 
     curl -fsSL "$url" -o "$stage/hat.zip" || fail 'Could not download the release ZIP.'
@@ -53,19 +91,20 @@ main() {
     installed_version=$("$stage/hat" --version)
     [ "$installed_version" = "hat $version" ] || fail 'Unexpected version in the release ZIP.'
 
-    # Publish the verified executable in one step, even if two installers run at once.
+    if [ -e "$destination" ] || [ -L "$destination" ]; then
+        check_existing_binary
+    fi
+    install_notices
+    # Publish only after all notices are available. Recheck a concurrent install.
     if ! ln "$stage/hat" "$bin_dir" 2>/dev/null; then
-        [ ! -L "$destination" ] && [ -f "$destination" ] && [ -x "$destination" ] ||
-            fail "Expected a regular executable at $destination."
+        check_existing_binary
         if ! cmp -s "$stage/hat" "$destination"; then
-            is_published_binary "$destination" ||
-                fail "Unrecognized executable at $destination. Move it aside yourself before installing Hat."
-            [ "$upgrade" = true ] || fail "Use --upgrade to replace the earlier Hat release at $destination."
             mv -fh "$stage/hat" "$destination" || fail "Could not replace $destination."
         fi
     fi
 
     printf '%s installed at %s\n' "$installed_version" "$destination"
+    printf 'License documents: %s\n' "$license_dir"
     if [ "$(command -v hat || true)" != "$destination" ]; then
         printf '%s\n' 'To use this copy, run the line below. For future zsh sessions, also add it to ~/.zshrc.' \
             'export PATH="$HOME/.local/bin:$PATH"'

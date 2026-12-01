@@ -307,6 +307,93 @@ fn exact_release_reproduces_the_shared_number_even_with_an_identical_local_relea
 }
 
 #[test]
+fn restored_release_keeps_the_eligible_version_until_the_draft_changes() {
+    let p = TestProject::new().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], code| run_with_home(&p, home.path(), None, args, code);
+    run(&["create", "design"], 0);
+    let draft = home.path().join(".hat/my-hats/design");
+    let file = draft.join("instructions/main.md");
+    fs::write(&file, "Original").unwrap();
+    run(&["release", "design", "--to", "1.0.0"], 0);
+    fs::write(&file, "Deprecated revision").unwrap();
+    run(&["release", "design", "--to", "2.0.0"], 0);
+    run(&["deprecate", "design@2.0.0"], 0);
+    fs::remove_dir_all(&draft).unwrap();
+    for _ in 0..2 {
+        let restored = run(&["release", "design"], 0);
+        assert_eq!(restored["changed"], false);
+        assert_eq!(restored["version"], "1.0.0");
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), "Original");
+    let other = home.path().join("incoming");
+    fs::create_dir_all(other.join("instructions")).unwrap();
+    let manifest = fs::read_to_string(draft.join("hat.yaml")).unwrap();
+    fs::write(other.join("hat.yaml"), manifest.replace("1.0.0", "1.5.0")).unwrap();
+    fs::write(other.join("instructions/main.md"), "Another release").unwrap();
+    run(&["install", other.to_str().unwrap()], 0);
+    assert_eq!(run(&["release", "design"], 0)["version"], "1.0.0");
+    fs::write(file, "New revision").unwrap();
+    assert_eq!(run(&["release", "design"], 0)["version"], "2.0.1");
+}
+
+#[test]
+fn restored_internal_file_and_directory_links_can_reproduce_a_shared_release() {
+    use std::os::unix::fs::symlink;
+    let sender = TestProject::new().unwrap();
+    let receiver = TestProject::new().unwrap();
+    let sender_home = tempfile::tempdir().unwrap();
+    let receiver_home = tempfile::tempdir().unwrap();
+    let send = |args: &[&str], code| run_with_home(&sender, sender_home.path(), None, args, code);
+    let receive =
+        |args: &[&str], code| run_with_home(&receiver, receiver_home.path(), None, args, code);
+    send(&["create", "design"], 0);
+    let draft = sender_home.path().join(".hat/my-hats/design");
+    fs::rename(draft.join("instructions"), draft.join("text")).unwrap();
+    symlink("text", draft.join("instructions")).unwrap();
+    fs::rename(draft.join("text/main.md"), draft.join("original.md")).unwrap();
+    symlink("../original.md", draft.join("text/main.md")).unwrap();
+    let exact = ["release", "design", "--to", "1.0.0", "--exact"];
+    send(&exact, 0);
+    send(&["use", "design", "--project", "hp-site"], 0);
+    let share = sender_home.path().join("share.json");
+    send(
+        &[
+            "export",
+            "--project",
+            "hp-site",
+            "--output",
+            share.to_str().unwrap(),
+        ],
+        0,
+    );
+    fs::remove_dir_all(&draft).unwrap();
+    assert_eq!(send(&exact, 0)["changed"], false);
+    assert!(draft.join("instructions").is_symlink());
+    assert!(draft.join("text/main.md").is_symlink());
+    let other = receiver_home.path().join(".hat/my-hats/design");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::rename(draft, other).unwrap();
+    receive(&exact, 0);
+    receive(
+        &[
+            "sync",
+            "--project",
+            "hp-site",
+            "--from",
+            share.to_str().unwrap(),
+        ],
+        0,
+    );
+    for path in [".claude/rules/hat.md", "AGENTS.override.md"] {
+        assert_eq!(
+            fs::read(sender.project_dir.join(path)).unwrap(),
+            fs::read(receiver.project_dir.join(path)).unwrap()
+        );
+    }
+}
+
+#[test]
 fn restoring_an_internal_link_only_releases_a_new_version_after_an_edit() {
     for grouped in [false, true] {
         let p = TestProject::new().unwrap();

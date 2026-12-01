@@ -343,13 +343,15 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
             let hash = store::digest(&bytes);
             if asset.from == "self" {
                 local_links |= resolved_path != Path::new(&asset.path);
-                working_files.insert(
-                    asset.path.clone(),
+                working_files.insert_local(
+                    asset_root,
+                    &asset.path,
+                    &resolved_path,
                     super::skills::SkillFile {
                         hash: hash.clone(),
                         executable,
                     },
-                );
+                )?;
                 if asset.kind == "instructions" {
                     instruction_files.insert(hash.clone(), bytes.clone());
                 }
@@ -622,11 +624,7 @@ fn install_prepared(source: &Path, prepared: PreparedHat, tx: &Connection) -> Re
         "INSERT OR IGNORE INTO scoped_instructions (manifest, instruction, material, paths) VALUES (?1, ?2, ?3, ?4)",
         params![hat.manifest_sha256, hat.instruction_sha256, hat.material_digest(), serde_json::to_string(&scoped_instructions)?],
     )?;
-    let files = store::put_blob(tx, &serde_json::to_vec(&working_files)?)?;
-    tx.execute(
-        "INSERT OR REPLACE INTO working_files (id, version, digest) VALUES (?1, ?2, ?3)",
-        params![hat.id, hat.version, files],
-    )?;
+    working_files.save(tx, &hat)?;
     record_snapshot(tx, &hat)?;
     Ok(hat)
 }

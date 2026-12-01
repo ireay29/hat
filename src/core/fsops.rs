@@ -398,6 +398,13 @@ impl Dir {
         self.sync()
     }
 
+    pub fn symlink_new(&self, name: &OsStr, target: &Path) -> io::Result<()> {
+        let name = component(name)?;
+        let target = CString::new(target.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        check(unsafe { libc::symlinkat(target.as_ptr(), self.0.as_raw_fd(), name.as_ptr()) })?;
+        self.sync()
+    }
+
     pub fn unlink(&self, name: &OsStr, directory: bool) -> io::Result<()> {
         let name = component(name)?;
         let flags = if directory { libc::AT_REMOVEDIR } else { 0 };

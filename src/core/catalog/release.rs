@@ -96,6 +96,24 @@ fn verify_existing_blobs(store: &Store, entry: &ResolvedEntry, draft: &PreparedH
     Ok(())
 }
 
+fn reuse(
+    store: &Store,
+    tx: Transaction<'_>,
+    entry: ResolvedEntry,
+    draft: &PreparedHat,
+) -> Result<Release> {
+    // Re-reading an original folder can backfill link information absent from
+    // an older catalog. Only save it after verifying the original material pin.
+    if draft.local_links
+        && draft.hat.material_digest() == entry.hat.material_digest()
+        && WorkingFiles::registered(store, &entry.hat)?.as_ref() != Some(&draft.working_files)
+    {
+        draft.working_files.save(&tx, &entry.hat)?;
+    }
+    tx.commit()?;
+    Ok(Release::existing(entry))
+}
+
 pub(crate) fn release(
     path: &Path,
     id: &str,
@@ -132,9 +150,33 @@ pub(crate) fn release(
         .as_ref()
         .is_some_and(|version| versions.contains(version));
     if let Some(version) = latest.filter(|_| !exact) {
-        let entry = existing(version)?;
+        let mut entry = existing(version)?;
+        // Restore chooses the newest eligible version. A higher deprecated
+        // number still reserves its place when allocating the next patch.
+        if entry.locally_deprecated || entry.manifest.lifecycle == "deprecated" {
+            for earlier in versions.iter().rev().skip(1) {
+                let candidate = existing(earlier)?;
+                if !candidate.locally_deprecated && candidate.manifest.lifecycle != "deprecated" {
+                    entry = candidate;
+                    break;
+                }
+            }
+        }
         if same_content(&store, &entry, &draft, &fields)? {
-            return Ok(Release::existing(entry));
+            return reuse(&store, tx, entry, &draft);
+        }
+        // A newer registration can arrive after the private copy was restored.
+        // Recognize the saved manifest and its material together, without
+        // treating the author's editable version field alone as provenance.
+        let original = Version::parse(&draft.hat.version)
+            .map_err(|e| Error::invalid(format!("invalid draft version: {e}")))?;
+        if entry.hat.version != draft.hat.version && versions.contains(&original) {
+            let base = existing(&original)?;
+            if base.hat.manifest_sha256 == draft.hat.manifest_sha256
+                && same_content(&store, &base, &draft, &fields)?
+            {
+                return reuse(&store, tx, base, &draft);
+            }
         }
     }
     let version = match (requested, latest) {
@@ -142,7 +184,7 @@ pub(crate) fn release(
             if !exact && requested_exists {
                 let entry = existing(&version)?;
                 if same_content(&store, &entry, &draft, &fields)? {
-                    return Ok(Release::existing(entry));
+                    return reuse(&store, tx, entry, &draft);
                 }
                 return Err(Error::conflict(format!(
                     "{id}@{version} is already installed with different content"
@@ -169,7 +211,11 @@ pub(crate) fn release(
     draft.hat.version.clone_from(&version);
     if exact && requested_exists {
         let entry = resolve_entry(&store, &format!("{id}@{version}"), &ids)?;
-        if entry.hat != draft.hat {
+        if entry.hat == draft.hat {
+            verify_existing_blobs(&store, &entry, &draft)?;
+        } else if entry.hat.manifest_sha256 != draft.hat.manifest_sha256
+            || !same_content(&store, &entry, &draft, &definition(&draft.manifest_bytes)?)?
+        {
             return Err(Error::conflict(format!(
                 "{id}@{version} is already registered with different content"
             ))
@@ -177,8 +223,7 @@ pub(crate) fn release(
                 "Check that this draft and its shared parts match the sender's release.",
             ));
         }
-        verify_existing_blobs(&store, &entry, &draft)?;
-        return Ok(Release::existing(entry));
+        return reuse(&store, tx, entry, &draft);
     }
     install_prepared(path, draft, &tx)?;
     tx.commit()?;

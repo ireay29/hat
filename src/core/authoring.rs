@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use super::{
     Error, Result, catalog,
-    fsops::{Dir, Entry},
+    fsops::{Entry, bounded_entry},
     store::{self, Store},
 };
 
@@ -201,7 +201,7 @@ fn working_directories(root: &Path, requested: &str) -> Result<BTreeMap<String, 
             Error::new(error.code, format!("{}: {}", path.display(), error.message))
                 .with_action("Correct the working directory or use an explicit directory path.")
         };
-        let identity = match Dir::open(&path).and_then(|dir| dir.entry(Path::new("hat.yaml"))) {
+        let identity = match bounded_entry(&path, &path.join("hat.yaml")) {
             Ok(Some(Entry::File(f))) => manifest_id(&f.bytes),
             Ok(Some(_)) => Err(Error::invalid("expected a regular hat.yaml")),
             Err(e) => Err(Error::io(4, "hat.yaml", e)),

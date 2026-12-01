@@ -13,6 +13,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = re.search(r"^    version=(\S+)$", (ROOT / "install.sh").read_text(), re.M)[1]
 README_COMMANDS = re.findall(r"\x60\x60\x60sh\n(\(\n.*?\n\))\n\x60\x60\x60", (ROOT / "README.md").read_text(), re.S)
+SOURCE_INSTALL = re.search(r"### Build from source.*?\n(\(\n.*?\n\))\n```",
+                           (ROOT / "README.md").read_text(), re.S)[1]
 
 
 class Installer(unittest.TestCase):
@@ -28,6 +30,8 @@ class Installer(unittest.TestCase):
         self.binary = f"#!/bin/sh\nprintf '%s\\n' 'hat {VERSION}'\n".encode()
         with zipfile.ZipFile(self.archive, "w") as archive:
             archive.writestr("hat", self.binary)
+            for name in ("LICENSE", "COPYRIGHT-library.html", "THIRD-PARTY-NOTICES.txt"):
+                archive.writestr(name, "Fixture for " + name)
         self.script = self.root / "install.sh"
         self.script.write_text(re.sub(
             r"(?m)^    zip_sha256=[0-9a-f]{64}$",
@@ -74,11 +78,46 @@ esac
         self.assertNotEqual(outcome.returncode, 0)
         self.assertFalse(self.destination.parent.exists())
 
+    def test_source_install_stops_before_cargo_for_files_and_dangling_links(self):
+        self.destination.parent.mkdir(parents=True)
+        marker = self.root / "cargo-started"
+        self.write_command("cargo", 'touch "$TEST_CARGO_MARKER"\n')
+        env = {**os.environ, "HOME": str(self.home), "TEST_CARGO_MARKER": str(marker),
+               "PATH": os.pathsep.join([str(self.bin), os.environ["PATH"]])}
+        self.destination.write_text("my command")
+        for _ in range(2):
+            outcome = subprocess.run(["sh", "-c", SOURCE_INSTALL], env=env, capture_output=True)
+            self.assertNotEqual(outcome.returncode, 0)
+            self.assertFalse(marker.exists())
+            if self.destination.is_symlink():
+                self.assertEqual(self.destination.readlink(), self.root / "missing")
+            else:
+                self.assertEqual(self.destination.read_text(), "my command")
+                self.destination.unlink()
+                self.destination.symlink_to(self.root / "missing")
+
     def test_valid_archive_installs_and_can_be_installed_again(self):
         for _ in range(2):
             outcome = self.execute_readme()
             self.assertEqual(outcome.returncode, 0, outcome.stderr)
             self.assertEqual(self.destination.read_bytes(), self.binary)
+            notices = self.home / ".local/share/hat/licenses" / VERSION
+            expected = ["THIRD-PARTY-NOTICES.txt"]
+            if VERSION not in ("0.1.0", "0.1.1"):
+                expected.extend(["LICENSE", "COPYRIGHT-library.html"])
+            for name in expected:
+                self.assertEqual((notices / name).read_text(), "Fixture for " + name)
+
+    def test_a_conflicting_notice_preserves_the_existing_notice_and_binary(self):
+        notice = self.home / ".local/share/hat/licenses" / VERSION / "THIRD-PARTY-NOTICES.txt"
+        notice.parent.mkdir(parents=True)
+        notice.write_text("Personal copy")
+        self.destination.parent.mkdir(parents=True)
+        self.destination.write_bytes(b"original executable")
+        self.destination.chmod(0o755)
+        self.assertNotEqual(self.execute_readme(upgrade=True).returncode, 0)
+        self.assertEqual(notice.read_text(), "Personal copy")
+        self.assertEqual(self.destination.read_bytes(), b"original executable")
 
     def test_upgrade_preserves_the_original_until_the_archive_passes_verification(self):
         self.destination.parent.mkdir(parents=True)

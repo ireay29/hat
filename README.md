@@ -12,12 +12,12 @@ Hat is a CLI for switching between setups for Claude Code and Codex. A *hat* bun
 (
   hat_tmp=$(mktemp -d) || exit
   trap 'rm -rf "$hat_tmp"' EXIT
-  curl -fsSL https://raw.githubusercontent.com/ireay29/hat/main/install.sh -o "$hat_tmp/install.sh" &&
+  curl -fsSL https://raw.githubusercontent.com/ireay29/hat/v1.0.0/install.sh -o "$hat_tmp/install.sh" &&
     sh "$hat_tmp/install.sh"
 )
 ```
 
-The [installer](install.sh) downloads the Hat v1.0.0 ZIP, verifies its SHA-256 checksum, and installs `hat` in `~/.local/bin`. If you already have an earlier version there, use the [upgrade steps](#upgrade-the-prebuilt-binary). Follow any PATH instructions the installer prints, then [try on your first hat](#quick-start).
+The [installer](https://github.com/ireay29/hat/blob/v1.0.0/install.sh) downloads the Hat v1.0.0 ZIP, verifies its SHA-256 checksum, and installs `hat` in `~/.local/bin`. If you already have an earlier version there, use the [upgrade steps](#upgrade-the-prebuilt-binary). Follow any PATH instructions the installer prints, then [try on your first hat](#quick-start).
 
 You can also build Hat from source on your Mac.
 
@@ -29,7 +29,7 @@ Use `--upgrade` to replace a binary from an earlier official Hat ZIP. The instal
 (
   hat_tmp=$(mktemp -d) || exit
   trap 'rm -rf "$hat_tmp"' EXIT
-  curl -fsSL https://raw.githubusercontent.com/ireay29/hat/main/install.sh -o "$hat_tmp/install.sh" &&
+  curl -fsSL https://raw.githubusercontent.com/ireay29/hat/v1.0.0/install.sh -o "$hat_tmp/install.sh" &&
     sh "$hat_tmp/install.sh" --upgrade
 )
 ```
@@ -41,9 +41,15 @@ You'll need Git, a current stable Rust toolchain with Cargo, and the Xcode Comma
 ```sh
 git clone --branch v1.0.0 --depth 1 https://github.com/ireay29/hat.git
 cd hat
-cargo build --release --locked
-mkdir -p "$HOME/.local/bin"
-install -m 755 target/release/hat "$HOME/.local/bin/hat"
+(
+  set -eu
+  destination="$HOME/.local/bin/hat"
+  if [ -e "$destination" ] || [ -L "$destination" ]; then
+    printf 'Already present: %s. Choose another install location or move it aside first.\n' "$destination" >&2
+    exit 1
+  fi
+  cargo install --locked --path . --root "$HOME/.local"
+)
 ```
 
 ### Verify the installation
@@ -120,19 +126,16 @@ If that project already has its own Skill at the same path, the preview reports 
 
 ### Add files to a hat by name
 
-From the folder containing your design instructions, use the hat's name for both `import` and `install`.
+Run these commands from the folder containing your design instructions. Use an existing hat name, or run `hat create design` once to start a new one.
 
 ```sh
-hat create design                          # Once, for a new hat
 hat import ./DESIGN.md --into design
-hat install design
+hat release design
 ```
 
-Hat adds the Markdown text to the hat's instructions. To add a Skill, pass the folder containing its `SKILL.md`, for example `hat import ./proofread --into design`.
+Hat keeps the Markdown text in your personal working copy under `~/.hat/my-hats/`. To add a Skill, import the folder containing its `SKILL.md` in the same way. For a hat registered from another project, Hat restores the latest eligible version if a working copy is needed. The original project keeps its files. Releasing the edited hat creates a new version; projects using an older version keep their selection.
 
-For an installed hat, skip `create`. When you first import by name, Hat uses your working copy under `~/.hat/my-hats/`. If it needs to create one, it copies the latest eligible installed version there. The command prints the directory it edited. The project you registered the hat from keeps its original files.
-
-After editing an installed hat, run `hat release design` to register the next version. Projects already using the previous version keep it until you select the new version. If an older registration contains several instructions saved as one text, run `hat install /path/to/original-hat` once to save the individual files.
+Older registrations may contain only the combined instruction text or may lack internal link information. To restore individual files and links, register the original folder again with the same command that produced the version.
 
 If two hats share a short name, use the full ID, such as `studio/design`. To edit a particular folder directly, use an explicit path such as `--into ./design`.
 
@@ -150,21 +153,27 @@ hat use design@0.1.0 --project /path/to/website
 
 `edit` opens a file in your personal working copy under `~/.hat/my-hats/`. If the hat was installed from another project, Hat first restores a private copy. With several instruction or Skill files, choose one by number or press Enter to cancel. Hat uses `VISUAL`, then `EDITOR`, then `vi`. For example, set `VISUAL='code --wait'` to edit in VS Code.
 
-Save drafts as often as you like. When you run `release`, Hat registers a local snapshot marked `ready`. The first release uses the version in `hat.yaml`. If the latest registered version has different content, Hat increments its patch number. Use `hat release design --to 2.0.0` to choose the number yourself. Running `release` with unchanged content reports the existing version and its lifecycle. For example, an unchanged version previously registered with `hat install` as `draft` still shows `draft`. After an edit, `release` registers the changed content as `ready`. Hat records the new version and lifecycle on the snapshot and preserves the comments and values in your working copy.
+Save drafts as often as you like. When you run `release`, Hat registers a local snapshot marked `ready`. The first release uses the version in `hat.yaml`. Hat compares a draft with the newest eligible registration. When the content changes, it increments the patch number of the highest registered version, including deprecated versions. Use `hat release design --to 2.0.0` to choose the number yourself. Running `release` with unchanged content reports the existing version and its lifecycle. For example, an unchanged version previously registered with `hat install` as `draft` still shows `draft`. After an edit, `release` registers the changed content as `ready`. Hat records the new version and lifecycle on the snapshot and preserves the comments and values in your working copy.
 
 After editing and releasing a second time, run `hat use design@0.1.1 --project /path/to/website` to switch that project. Each other project keeps its own pinned version.
 
-To reproduce a released hat on another machine, use the same Hat build on both machines. Copy the sender’s working folder into `~/.hat/my-hats/design`, preserving its files, permissions and internal links, and register the same shared sources. For a project that exported `design@0.1.1`, run:
+## Share a project’s hats
+
+On the sending machine, run `hat export --output share.json` in the project. Send that file and the hat folders used for its pinned versions. On the receiving machine, use the same Hat build, preserve the files, permissions and internal links, and register any shared sources.
+
+Use the same registration method that produced each pinned version:
+
+- **Registered with `hat install`**, as in Quick start: run `hat install /path/to/copied-hat` with the matching folder, including its original `hat.yaml`.
+- **Issued by `hat release`**: place the matching working folder in `~/.hat/my-hats/`. For a shared `design@0.1.1`, run `hat release design --to 0.1.1 --exact`. This registers the requested number even if another version has identical content. A conflicting registration at that number is preserved and the command stops.
+
+In the receiving project, preview the files that will be added, changed, or removed, then apply the shared configuration:
 
 ```sh
-hat release design --to 0.1.1 --exact
 hat sync --from /path/to/share.json --dry-run
 hat sync --from /path/to/share.json
 ```
 
-`--exact` registers the requested number even when another version has identical content. If that number already exists with different material, Hat stops and preserves it. The preview lists the files that applying the shared configuration will add, change, or remove.
-
 ## License
 
 Copyright (c) 2026 ireay29. Hat is licensed under the [MIT License](LICENSE).
-Release ZIPs include third-party license notices in `THIRD-PARTY-NOTICES.txt`.
+The release ZIP includes `LICENSE`, `THIRD-PARTY-NOTICES.txt`, and the Rust standard library’s `COPYRIGHT-library.html`. Quick install saves all three under `~/.local/share/hat/licenses/1.0.0/`.

@@ -6,15 +6,14 @@ use std::{
 use super::{Manifest, Rule, parse_manifest};
 use crate::core::{
     Error, Result,
-    fsops::{Dir, Entry, Node},
+    fsops::{Dir, Entry, Node, bounded_entry},
     skills,
 };
 
 pub(crate) fn editable_files(path: &Path, id: &str) -> Result<Vec<String>> {
     let dir = Dir::open(path).map_err(|e| Error::io(4, path.display(), e))?;
-    let Some(Entry::File(file)) = dir
-        .entry(Path::new("hat.yaml"))
-        .map_err(|e| Error::io(4, "hat.yaml", e))?
+    let Some(Entry::File(file)) =
+        bounded_entry(path, &path.join("hat.yaml")).map_err(|e| Error::io(4, "hat.yaml", e))?
     else {
         return Err(Error::invalid("expected a regular hat.yaml"));
     };
