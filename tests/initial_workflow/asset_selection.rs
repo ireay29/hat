@@ -30,7 +30,10 @@ fn groups_select_assets_in_place_and_freeze_the_shared_closet() {
         ("instructions/a-first.md", b"first in group"),
         ("instructions/bad.md", b""),
         ("instructions/notes.txt", b"ignored"),
-        ("skills/proofread/SKILL.md", b"Original Skill"),
+        (
+            "skills/proofread/SKILL.md",
+            b"---\nname: proofread\ndescription: Proofread release notes.\n---\nOriginal Skill",
+        ),
         ("skills/proofread/examples/sample.txt", b"example"),
         ("skills/publish/invalid", b"unselected"),
         ("skills/README.md", b"loose file"),
@@ -107,13 +110,15 @@ sources:
     layer(&p, &["sync"], 0);
     assert_eq!(p.snapshot().unwrap(), placed);
     assert_eq!(run(&p, &["show", "marketing"], 0), show);
-    assert_eq!(
-        layer(&p, &["trace", "team/skills/proofread"], 0)["uses"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    for (asset, reason) in [
+        ("team/skills/proofread", "Included by all: true in hat.yaml"),
+        ("self/instructions/brand", "Listed by path in hat.yaml"),
+    ] {
+        let trace = layer(&p, &["trace", asset], 0);
+        let uses = trace["uses"].as_array().unwrap();
+        assert_eq!(uses.len(), 2);
+        assert!(uses.iter().all(|row| row["selection_reason"] == reason));
+    }
 }
 
 #[test]

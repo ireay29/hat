@@ -45,6 +45,12 @@ pub struct FileContent {
     pub bytes: Vec<u8>,
 }
 
+pub(super) struct FileDigest {
+    pub stamp: Stamp,
+    pub mode: u32,
+    pub privately_owned: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Node {
     File(Id),
@@ -59,6 +65,40 @@ pub enum Entry<T = FileContent> {
 }
 
 pub struct Dir(File);
+
+#[derive(Default)]
+pub(super) struct FilenameRules {
+    ignore_case: bool,
+    normalize_unicode: bool,
+}
+
+impl FilenameRules {
+    pub(super) fn key(&self, name: &str) -> String {
+        if name.is_ascii() {
+            return if self.ignore_case {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_owned()
+            };
+        }
+        if self.normalize_unicode {
+            let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
+            let decomposed = nfd.normalize(name);
+            if self.ignore_case {
+                let folded = icu_casemap::CaseMapper::new().fold_string(&decomposed);
+                return nfd.normalize(&folded).into_owned();
+            }
+            return decomposed.into_owned();
+        }
+        if self.ignore_case {
+            icu_casemap::CaseMapper::new()
+                .fold_string(name)
+                .into_owned()
+        } else {
+            name.to_owned()
+        }
+    }
+}
 
 impl Dir {
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -85,21 +125,47 @@ impl Dir {
         Ok(self)
     }
 
-    pub fn filename_key(&self, name: &str) -> String {
+    pub(super) fn filename_rules(&self) -> FilenameRules {
         #[cfg(target_os = "macos")]
-        if unsafe { libc::fpathconf(self.0.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } == 0 {
-            return name.to_lowercase();
+        {
+            let fd = self.0.as_raw_fd();
+            let mut info = MaybeUninit::<libc::statfs>::uninit();
+            let normalize_unicode = if unsafe { libc::fstatfs(fd, info.as_mut_ptr()) } == 0 {
+                // fstatfs fills this buffer and returns a NUL-terminated filesystem name.
+                let info = unsafe { info.assume_init() };
+                // APFS compares canonical Unicode spellings even on case-sensitive volumes.
+                unsafe { CStr::from_ptr(info.f_fstypename.as_ptr()) }.to_bytes() == b"apfs"
+            } else {
+                false
+            };
+            FilenameRules {
+                ignore_case: unsafe { libc::fpathconf(fd, libc::_PC_CASE_SENSITIVE) } == 0,
+                normalize_unicode,
+            }
         }
-        name.to_owned()
+        #[cfg(not(target_os = "macos"))]
+        FilenameRules::default()
     }
 
     pub fn id(&self) -> io::Result<Id> {
         Ok(Id::from_metadata(&self.0.metadata()?))
     }
 
+    pub(super) fn max_filename_bytes(&self) -> Option<usize> {
+        usize::try_from(unsafe { libc::fpathconf(self.0.as_raw_fd(), libc::_PC_NAME_MAX) }).ok()
+    }
+
     pub fn is_private_reservation(&self, mode: u32) -> io::Result<bool> {
+        Ok(self.owned_permissions()? == Some(mode))
+    }
+
+    pub(super) fn owned_permissions(&self) -> io::Result<Option<u32>> {
         let metadata = self.0.metadata()?;
-        Ok(metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o7777 == mode)
+        #[cfg(target_os = "macos")]
+        if access_control::for_fd(self.0.as_raw_fd())? {
+            return Ok(None);
+        }
+        Ok((metadata.uid() == unsafe { libc::geteuid() }).then_some(metadata.mode() & 0o7777))
     }
 
     pub fn enable_staging_writes(&self) -> io::Result<()> {
@@ -189,15 +255,22 @@ impl Dir {
     }
 
     pub(super) fn entry_digest(&self, name: &OsStr) -> io::Result<Option<Entry<Stamp>>> {
-        self.read_entry(name, |id| {
-            self.read_checked(name, id, |file, _| {
-                let mut hash = Sha256::new();
-                io::copy(file, &mut hash)?;
-                Ok(Stamp {
+        self.read_entry(name, |id| self.read_digest(name, id).map(|file| file.stamp))
+    }
+
+    pub(super) fn read_digest(&self, name: &OsStr, id: Id) -> io::Result<FileDigest> {
+        self.read_checked(name, id, |file, _| {
+            let mut hash = Sha256::new();
+            io::copy(file, &mut hash)?;
+            let info = file.metadata()?;
+            Ok(FileDigest {
+                stamp: Stamp {
                     id,
                     sha256: format!("{:x}", hash.finalize()),
-                    executable: file.metadata()?.mode() & 0o111 != 0,
-                })
+                    executable: info.mode() & 0o111 != 0,
+                },
+                mode: info.mode() & 0o7777,
+                privately_owned: info.uid() == unsafe { libc::geteuid() } && info.nlink() == 1,
             })
         })
     }
@@ -474,6 +547,44 @@ impl Dir {
 
 const DIR_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+#[cfg(target_os = "macos")]
+pub(super) use access_control::for_path as has_extended_acl;
+
+#[cfg(target_os = "macos")]
+mod access_control {
+    use super::*;
+
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+        fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+    }
+
+    pub(in crate::core) fn for_path(path: &Path) -> io::Result<bool> {
+        let path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        has_acl(unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) })
+    }
+
+    pub(super) fn for_fd(fd: libc::c_int) -> io::Result<bool> {
+        has_acl(unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) })
+    }
+
+    fn has_acl(acl: *mut libc::c_void) -> io::Result<bool> {
+        if !acl.is_null() {
+            unsafe { acl_free(acl) };
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            // macOS returns ENOENT for a file without an extended ACL.
+            Some(libc::ENOENT | libc::ENOTSUP) => Ok(false),
+            _ => Err(error),
+        }
+    }
+}
 
 /// Resolve in-tree links, then read through the root descriptor without following
 /// any links that may have replaced components since resolution.

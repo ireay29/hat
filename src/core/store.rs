@@ -1,6 +1,9 @@
 use std::{
     env, fs, io,
-    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -10,6 +13,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 use super::error::{Error, Result};
+use super::fsops::Dir;
 use super::operation::Journal;
 use super::plan::Selection;
 
@@ -33,6 +37,12 @@ CREATE TABLE IF NOT EXISTS sources (name TEXT PRIMARY KEY, path BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS asset_lists (
     manifest TEXT PRIMARY KEY REFERENCES blobs(digest),
     digest TEXT REFERENCES blobs(digest), material_digest TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS scoped_instructions (
+    manifest TEXT NOT NULL REFERENCES blobs(digest),
+    instruction TEXT NOT NULL REFERENCES blobs(digest),
+    material TEXT NOT NULL, paths TEXT NOT NULL,
+    PRIMARY KEY (manifest, instruction, material)
 );
 CREATE TABLE IF NOT EXISTS source_materials (manifest TEXT PRIMARY KEY REFERENCES blobs(digest), snapshots TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS local_snapshots (
@@ -73,7 +83,11 @@ CREATE TABLE IF NOT EXISTS operations (
 CREATE TABLE IF NOT EXISTS history (
     sequence INTEGER PRIMARY KEY, path BLOB NOT NULL, kind TEXT NOT NULL,
     before_state TEXT, after_state TEXT, committed_at INTEGER
-);";
+);
+CREATE INDEX IF NOT EXISTS history_by_project ON history(path, sequence);";
+
+const DATABASE: &str = "hat.sqlite3";
+const SIDECARS: [&str; 3] = ["hat.sqlite3-journal", "hat.sqlite3-wal", "hat.sqlite3-shm"];
 
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -99,7 +113,7 @@ pub(super) fn user_home() -> Result<PathBuf> {
 }
 
 fn has_catalog(dir: &Path) -> Result<bool> {
-    let path = dir.join("hat.sqlite3");
+    let path = dir.join(DATABASE);
     match fs::symlink_metadata(&path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -171,20 +185,15 @@ pub struct Store {
 
 impl Store {
     pub fn read(dir: &Path) -> Result<Option<Self>> {
-        let path = dir.join("hat.sqlite3");
-        match fs::metadata(&path) {
-            Ok(_) => Self::open(dir, OpenFlags::SQLITE_OPEN_READ_ONLY).map(Some),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(Error::io(5, path.display(), error)),
+        if !has_catalog(dir)? {
+            return Ok(None);
         }
+        Self::open(dir, OpenFlags::SQLITE_OPEN_READ_ONLY, false).map(Some)
     }
 
     pub fn write(dir: &Path) -> Result<Self> {
         private_directory(dir)?;
-        let store = Self::open(
-            dir,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-        )?;
+        let store = Self::open(dir, OpenFlags::SQLITE_OPEN_READ_WRITE, true)?;
         store
             .conn
             .execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
@@ -200,12 +209,65 @@ impl Store {
         Ok(store)
     }
 
-    fn open(dir: &Path, flags: OpenFlags) -> Result<Self> {
+    fn open(dir: &Path, flags: OpenFlags, create: bool) -> Result<Self> {
         let dir = fs::canonicalize(dir).map_err(|error| Error::io(5, dir.display(), error))?;
-        let conn = Connection::open_with_flags(
-            dir.join("hat.sqlite3"),
-            flags | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
+        let owned_mode = Dir::open(&dir)
+            .and_then(|directory| directory.owned_permissions())
+            .map_err(|error| Error::io(5, dir.display(), error))?;
+        let Some(mode) = owned_mode.filter(|mode| mode & 0o022 == 0) else {
+            return Err(unsafe_storage(
+                &dir,
+                "must be an owned directory without extended ACLs or group/other write access",
+            ));
+        };
+        let database = dir.join(DATABASE);
+        if create {
+            // SQLite's default mode depends on the caller's umask. Reserve the
+            // database before opening a connection so a wide umask cannot expose it.
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&database)
+            {
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(Error::io(5, database.display(), error)),
+            }
+        }
+        let owner = unsafe { libc::geteuid() };
+        for name in std::iter::once(DATABASE).chain(SIDECARS) {
+            let path = dir.join(name);
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if name != DATABASE && error.kind() == io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => return Err(Error::io(5, path.display(), error)),
+            };
+            if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != owner {
+                return Err(unsafe_storage(
+                    &path,
+                    "must be an owned regular file with one link",
+                ));
+            }
+            #[cfg(target_os = "macos")]
+            if super::fsops::has_extended_acl(&path)
+                .map_err(|error| Error::io(5, path.display(), error))?
+            {
+                return Err(unsafe_storage(
+                    &path,
+                    "extended ACLs prevent verifying access",
+                ));
+            }
+            if mode & 0o011 != 0 && metadata.mode() & 0o077 != 0 {
+                return Err(unsafe_storage(
+                    &path,
+                    "permissions expose the file through this directory",
+                ));
+            }
+        }
+        let conn = Connection::open_with_flags(database, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         Ok(Self { conn })
@@ -349,6 +411,12 @@ impl Store {
             .execute("DELETE FROM operations WHERE path = ?1", [key(project)])?;
         Ok(())
     }
+}
+
+fn unsafe_storage(path: &Path, reason: &str) -> Error {
+    Error::new(5, format!("{}: {reason}", path.display())).with_action(
+        "Use a private Hat data directory owned by your account (0700) and regular database files (0600), with no extended ACLs. Check any existing records before retrying.",
+    )
 }
 
 pub fn put_blob(conn: &Connection, bytes: &[u8]) -> Result<String> {

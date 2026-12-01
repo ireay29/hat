@@ -31,7 +31,7 @@ struct Identity {
 }
 
 pub(super) fn manifest_id(bytes: &[u8]) -> Result<String> {
-    let identity: Identity = serde_yaml_ng::from_slice(bytes)
+    let identity: Identity = yaml_serde::from_slice(bytes)
         .map_err(|e| Error::invalid(format!("invalid hat.yaml: {e}")))?;
     catalog::validate_id(&identity.id)?;
     Ok(identity.id)
@@ -85,7 +85,7 @@ impl Target {
             Err(e) => return Err(Error::io(4, home.display(), e)),
         };
         let root = home.join(".hat/my-hats");
-        let drafts = working_directories(&root, catalog::short_name(name))?;
+        let drafts = working_directories(&root, name)?;
         ids.extend(drafts.keys().cloned());
         if !ids
             .iter()
@@ -142,6 +142,19 @@ impl Target {
         }
     }
 
+    pub fn personal_copy(name: &str) -> Result<(PathBuf, String)> {
+        match Self::resolve(Path::new(name))? {
+            Self::Directory { path, id: Some(id) } => Ok((path, id)),
+            Self::Installed { path, id, store } => {
+                catalog::restore(&store, &id, &path, |_| Ok(()))?;
+                Ok((path, id))
+            }
+            Self::Directory { .. } => Err(Error::invalid(
+                "expected a hat name, such as design or studio/design",
+            )),
+        }
+    }
+
     pub fn install(self) -> Result<catalog::HatVersion> {
         match self {
             Self::Directory { path, id } => catalog::install_draft(&path, id.as_deref()),
@@ -152,13 +165,24 @@ impl Target {
     }
 }
 
-fn working_directories(root: &Path, short: &str) -> Result<BTreeMap<String, PathBuf>> {
+fn working_directories(root: &Path, requested: &str) -> Result<BTreeMap<String, PathBuf>> {
+    let short = catalog::short_name(requested);
+    let qualified = requested.contains('/');
+    let conventional_id = requested.replace('/', "+");
+    let matches = |id: &str| {
+        if qualified {
+            id == requested
+        } else {
+            catalog::short_name(id) == short
+        }
+    };
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(Error::io(4, root.display(), e)),
     };
     let mut drafts = BTreeMap::new();
+    let mut short_folder_error = None;
     for entry in entries {
         let entry = entry.map_err(|e| Error::io(4, root.display(), e))?;
         let path = entry.path();
@@ -167,22 +191,30 @@ fn working_directories(root: &Path, short: &str) -> Result<BTreeMap<String, Path
         if name.starts_with('.') {
             continue;
         }
-        let conventional =
-            name == short || name.rsplit_once('+').is_some_and(|(_, part)| part == short);
-        let manifest = Dir::open(&path).and_then(|dir| dir.entry(Path::new("hat.yaml")));
-        let id = match manifest {
-            Ok(Some(Entry::File(f))) => match manifest_id(&f.bytes) {
-                Ok(id) if catalog::short_name(&id) == short => id,
-                Err(error) if conventional => return Err(error),
-                _ => continue,
-            },
-            Err(e) if conventional => return Err(Error::io(4, path.display(), e)),
-            Ok(Some(_)) if conventional => {
-                return Err(Error::invalid(format!(
-                    "expected a regular hat.yaml in {}",
-                    path.display()
-                )));
+        let conventional = name == short
+            || if qualified {
+                name == conventional_id
+            } else {
+                name.rsplit_once('+').is_some_and(|(_, part)| part == short)
+            };
+        let path_error = |error: Error| {
+            Error::new(error.code, format!("{}: {}", path.display(), error.message))
+                .with_action("Correct the working directory or use an explicit directory path.")
+        };
+        let identity = match Dir::open(&path).and_then(|dir| dir.entry(Path::new("hat.yaml"))) {
+            Ok(Some(Entry::File(f))) => manifest_id(&f.bytes),
+            Ok(Some(_)) => Err(Error::invalid("expected a regular hat.yaml")),
+            Err(e) => Err(Error::io(4, "hat.yaml", e)),
+            Ok(None) => continue,
+        };
+        let id = match identity {
+            Ok(id) if matches(&id) => id,
+            Err(error) if qualified && name == short => {
+                // A short folder can belong to any namespace. Prefer a verified ID.
+                short_folder_error = Some(path_error(error));
+                continue;
             }
+            Err(error) if conventional => return Err(path_error(error)),
             _ => continue,
         };
         if drafts.insert(id.clone(), path).is_some() {
@@ -190,6 +222,11 @@ fn working_directories(root: &Path, short: &str) -> Result<BTreeMap<String, Path
                 "multiple working directories for {id}; use an explicit path"
             )));
         }
+    }
+    if drafts.is_empty()
+        && let Some(error) = short_folder_error
+    {
+        return Err(error);
     }
     Ok(drafts)
 }

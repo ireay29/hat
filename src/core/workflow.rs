@@ -12,7 +12,9 @@ use super::{
     error::{Error, Result},
     fsops::Entry,
     operation,
-    plan::{self, Plan, Project, RUNTIMES, Selection, VersionRequest, base_name, parent_dir},
+    plan::{
+        self, Diagnostic, Plan, Project, RUNTIMES, Selection, VersionRequest, base_name, parent_dir,
+    },
     sharing,
     store::{self, Store},
 };
@@ -24,13 +26,15 @@ pub enum UseOutcome {
     Applied {
         selection: Selection,
         changed: bool,
-        #[serde(skip)]
         session_changes: SessionChanges,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        diagnostics: Vec<Diagnostic>,
     },
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize)]
 pub struct SessionChanges {
+    #[serde(rename = "claude-code")]
     pub claude_code: bool,
     pub codex: bool,
     pub codex_instructions: bool,
@@ -250,6 +254,7 @@ fn place_selection(
             selection: selection.clone(),
             changed: false,
             session_changes: SessionChanges::default(),
+            diagnostics: Vec::new(),
         });
     }
     ensure_write_support(&project)?;
@@ -261,6 +266,7 @@ fn place_selection(
         selection: selection.expect("the placement plan selects at least one hat"),
         changed: true,
         session_changes: SessionChanges::from_plan(&plan),
+        diagnostics: plan.diagnostics,
     })
 }
 
@@ -277,6 +283,7 @@ pub enum LayerOutcome {
         apps: Vec<AppStatus>,
         changed: bool,
         session_changes: SessionChanges,
+        diagnostics: Vec<Diagnostic>,
         message: String,
     },
 }
@@ -313,20 +320,15 @@ pub fn change_layers(
             )),
         };
     };
-    let mut store = if dry_run {
-        read
-    } else {
-        drop(read);
-        Store::write(&directory)?
-    };
-    check_pending(&store, &project)?;
-    let (previous, _) = store.checked_state(&project.path)?;
+    let snapshot = read.conn.unchecked_transaction()?;
+    check_pending(&read, &project)?;
+    let (previous, _) = read.checked_state(&project.path)?;
     if previous.as_ref().is_some_and(|s| s.root != project.id) {
         return Err(Error::conflict(
             "project directory identity changed since application",
         ));
     }
-    let registered = catalog::registered_ids(&store.conn)?;
+    let registered = catalog::registered_ids(&read.conn)?;
     let mut hats = previous
         .as_ref()
         .map(|s| s.hats.clone())
@@ -336,7 +338,18 @@ pub fn change_layers(
         LayerChange::Fusion(name) => {
             let targets = plan::targets(runtime, previous.as_ref())?;
             let ids = known_ids(registered.clone(), previous.as_ref());
-            let requested = catalog::resolve(&store, name, &ids)?;
+            let (base_name, version) = catalog::version_request(name)?;
+            let id = catalog::registered_name(base_name, &ids)?;
+            let version = version.map(|v| v.to_string());
+            let pinned = version.as_ref().and_then(|v| {
+                hats.values()
+                    .flatten()
+                    .find(|h| h.id == id && h.version == *v)
+            });
+            let requested = match pinned {
+                Some(hat) => hat.clone(),
+                None => catalog::resolve(&read, name, &ids)?,
+            };
             let hat = fusion_hat(requested, &hats, &targets, project_arg)?;
             (operation::Kind::Fusion, hat, targets)
         }
@@ -392,7 +405,7 @@ pub fn change_layers(
         );
     }
     let plan = plan::make(
-        &store,
+        &read,
         &project,
         plan::Material::Layers {
             hat: &hat,
@@ -410,6 +423,9 @@ pub fn change_layers(
         return Ok(LayerOutcome::Plan(plan));
     }
     ensure_write_support(&project)?;
+    snapshot.commit()?;
+    drop(read);
+    let mut store = Store::write(&directory)?;
     let selection = operation::apply(&mut store, &project, &plan, previous.as_ref(), kind, None)?;
     let verb = if kind == operation::Kind::Fusion {
         "Added"
@@ -421,7 +437,7 @@ pub fn change_layers(
         selection,
         Some(&hat),
         registered,
-        Some(&plan),
+        Some(plan),
         format!("{verb} {}@{}", hat.id, hat.version),
     )
 }
@@ -505,7 +521,7 @@ fn layer_result(
     selection: Option<Selection>,
     hat: Option<&catalog::HatVersion>,
     registered: BTreeSet<String>,
-    applied_plan: Option<&Plan>,
+    applied_plan: Option<Plan>,
     message: String,
 ) -> Result<LayerOutcome> {
     let ids = known_ids(registered, selection.as_ref());
@@ -516,7 +532,11 @@ fn layer_result(
         selection,
         changed: applied_plan.is_some(),
         session_changes: applied_plan
+            .as_ref()
             .map(SessionChanges::from_plan)
+            .unwrap_or_default(),
+        diagnostics: applied_plan
+            .map(|plan| plan.diagnostics)
             .unwrap_or_default(),
         message,
     })
@@ -735,10 +755,7 @@ pub(super) fn app_statuses(
                         )
                     })?;
                     if let Some(ownership) = &item.mcp {
-                        match project
-                            .checked_dir(parent, *parent_id)
-                            .and_then(|dir| dir.entry(Path::new(base_name(&item.path))))
-                        {
+                        match super::mcp::placed_config(project, selection, item) {
                             Ok(Some(Entry::File(file)))
                                 if ownership.matches(runtime, &file.bytes) =>
                             {
@@ -832,13 +849,13 @@ fn codex_input_state(project: &Project, expected: Option<&super::fsops::Stamp>) 
 pub fn rollback(path: &Path) -> Result<bool> {
     let project = Project::open(path)?;
     let directory = data_outside_project(&project)?;
-    if Store::read(&directory)?.is_none() {
+    let Some(read) = Store::read(&directory)? else {
         return Ok(false);
-    }
+    };
     lock_project(&project)?;
-    let mut store = Store::write(&directory)?;
-    check_pending(&store, &project)?;
-    let (selection, change) = store.checked_state(&project.path)?;
+    let snapshot = read.conn.unchecked_transaction()?;
+    check_pending(&read, &project)?;
+    let (selection, change) = read.checked_state(&project.path)?;
     let Some(change) = change else {
         return Ok(false);
     };
@@ -853,6 +870,9 @@ pub fn rollback(path: &Path) -> Result<bool> {
         }
     }
     ensure_write_support(&project)?;
+    snapshot.commit()?;
+    drop(read);
+    let mut store = Store::write(&directory)?;
     operation::rollback(
         &mut store,
         &project,
@@ -865,35 +885,40 @@ pub fn rollback(path: &Path) -> Result<bool> {
 pub fn recover(path: &Path) -> Result<Option<&'static str>> {
     let project = Project::open(path)?;
     let directory = data_outside_project(&project)?;
-    if Store::read(&directory)?.is_none() {
+    let Some(read) = Store::read(&directory)? else {
         return Ok(None);
-    }
+    };
     lock_project(&project)?;
-    let store = Store::write(&directory)?;
-    let Some(mut journal) = store.operation(&project.path)? else {
+    let Some(mut journal) = read.operation(&project.path)? else {
         return Ok(None);
     };
     project
         .dir
         .require_exclusive_rename()
         .map_err(|e| Error::io(7, project.path.display(), e))?;
+    drop(read);
+    let store = Store::write(&directory)?;
     operation::settle(&store, &project, &mut journal)?;
     Ok(Some(journal.kind.name()))
 }
 
 pub(super) fn check_pending(store: &Store, project: &Project) -> Result<()> {
     if let Some(journal) = store.operation(&project.path)? {
-        return Err(Error::new(
-            7,
-            format!(
-                "{} needs recovery in {}; staging/backup: {}. Run 'hat recover'",
-                journal.kind.name(),
-                project.path.display(),
-                project.path.join(journal.work).display(),
-            ),
-        ));
+        return Err(pending_recovery(&project.path, &journal));
     }
     Ok(())
+}
+
+pub(super) fn pending_recovery(path: &Path, journal: &operation::Journal) -> Error {
+    Error::new(
+        7,
+        format!(
+            "{} needs recovery in {}; staging/backup: {}. Run 'hat recover'",
+            journal.kind.name(),
+            path.display(),
+            path.join(&journal.work).display(),
+        ),
+    )
 }
 
 pub(super) fn lock_preview(project: &Project) -> Result<()> {

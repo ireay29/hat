@@ -1,5 +1,5 @@
 use saphyr_parser::{Event, Parser, Span};
-use serde_yaml_ng::Value;
+use yaml_serde::Value;
 
 use crate::core::{Error, Result};
 
@@ -11,14 +11,14 @@ pub(super) enum ManifestEdit {
 
 pub(super) fn append_asset(raw: &[u8], kind: &str, path: &str) -> Result<ManifestEdit> {
     let original = std::str::from_utf8(raw).map_err(|e| Error::invalid(e.to_string()))?;
-    let mut expected: Value = serde_yaml_ng::from_str(original)
+    let mut expected: Value = yaml_serde::from_str(original)
         .map_err(|e| Error::invalid(format!("invalid hat.yaml: {e}")))?;
     let assets = expected
         .get_mut("assets")
         .and_then(Value::as_sequence_mut)
         .ok_or_else(|| Error::invalid("hat.yaml requires an assets list"))?;
     let entry = serde_json::json!({"from":"self","kind":kind,"path":path});
-    let value = serde_yaml_ng::to_value(&entry).map_err(|e| Error::invalid(e.to_string()))?;
+    let value = yaml_serde::to_value(&entry).map_err(|e| Error::invalid(e.to_string()))?;
     if assets
         .iter()
         .any(|a| a.get("from") == value.get("from") && a.get("path") == value.get("path"))
@@ -34,7 +34,7 @@ pub(super) fn append_asset(raw: &[u8], kind: &str, path: &str) -> Result<Manifes
             && a.get("from") == value.get("from")
             && a.get("kind") == value.get("kind")
     }) {
-        let rule: crate::core::catalog::selection::Rule = serde_yaml_ng::from_value(entry.clone())
+        let rule: crate::core::catalog::selection::Rule = yaml_serde::from_value(entry.clone())
             .map_err(|e| Error::invalid(format!("invalid hat.yaml: {e}")))?;
         if rule.includes_import(kind, path) {
             return Ok(ManifestEdit::Included);
@@ -66,7 +66,7 @@ pub(super) fn append_asset(raw: &[u8], kind: &str, path: &str) -> Result<Manifes
     for (offset, addition) in insertions {
         let mut edited = original.to_owned();
         edited.insert_str(bom_len + offset, &addition);
-        if serde_yaml_ng::from_str::<Value>(&edited).is_ok_and(|doc| doc == expected) {
+        if yaml_serde::from_str::<Value>(&edited).is_ok_and(|doc| doc == expected) {
             return Ok(ManifestEdit::Append(edited.into_bytes()));
         }
     }

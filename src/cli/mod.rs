@@ -1,5 +1,10 @@
+mod edit;
+
 use std::{
+    cell::RefCell,
     ffi::{OsStr, OsString},
+    fmt,
+    io::{self, Write},
     path::PathBuf,
     process::ExitCode,
 };
@@ -9,6 +14,26 @@ use serde_json::json;
 
 use crate::core::{self, Error, Result, UseOutcome};
 
+thread_local! {
+    static OUTPUT_ERROR: RefCell<Option<io::Error>> = const { RefCell::new(None) };
+}
+
+fn write_output(args: fmt::Arguments<'_>) {
+    OUTPUT_ERROR.with_borrow_mut(|failure| {
+        if failure.is_none() {
+            *failure = io::stdout().lock().write_fmt(args).err();
+        }
+    });
+}
+
+macro_rules! output {
+    ($($arg:tt)*) => { write_output(format_args!("{}\n", format_args!($($arg)*))) };
+}
+
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{ let _ = writeln!(io::stderr().lock(), $($arg)*); }};
+}
+
 const HELP: &str = "\
 Hat CLI for Claude Code and Codex project instructions, Skills, Agents and MCP settings (stdio or Streamable HTTP).
 
@@ -16,6 +41,8 @@ Usage: hat <COMMAND> [OPTIONS]
 
 Commands:
   create <NAME>          Create a hat template (use --kind closet for shared parts)
+  edit <NAME>            Open an instruction or Skill file in your editor
+  release <NAME> [--to VERSION [--exact]]  Register a ready version. Use --exact to reproduce a shared release
   check <PATH>           Check a local hat definition and its assets
   import <PATH> --into <NAME|DIR> [--kind KIND]  Add a Markdown instruction or Skill
   source add <NAME> <DIR>  Register a local shared asset directory
@@ -68,6 +95,8 @@ enum Command {
     Show,
     Registration(core::RegistrationChange),
     Create,
+    Edit,
+    Release,
     Check,
     Install,
     SourceAdd,
@@ -103,6 +132,7 @@ struct Options {
     runtime: Option<OsString>,
     format: Option<OsString>,
     to: Option<OsString>,
+    exact: bool,
     all: bool,
     dry_run: bool,
     show_content: bool,
@@ -121,7 +151,7 @@ impl Report {
         result["source"] = json!(self.source);
         result["failure_reason"] = json!(failure.map(|(reason, _)| reason));
         result["next_action"] = json!(failure.map(|(_, action)| action));
-        println!(
+        output!(
             "{}",
             json!({ "schema_version": 1, "kind": kind, "result": result })
         );
@@ -132,21 +162,29 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let args: Vec<_> = args.into_iter().collect();
     let json = args.iter().any(|arg| arg == "--json");
     let mut report = Report::default();
-    match run_inner(&args, json, &mut report) {
-        Ok(code) => ExitCode::from(code),
+    let code = match run_inner(&args, json, &mut report) {
+        Ok(code) => code,
         Err(error) => {
             if json {
                 report.print("error", &error, Some((&error.message, error.next_action())));
             }
-            eprintln!("hat: {}. {}", error.message, error.next_action());
-            ExitCode::from(error.code)
+            diagnostic!("hat: {}. {}", error.message, error.next_action());
+            error.code
+        }
+    };
+    let delivery_error = OUTPUT_ERROR.take().or_else(|| io::stdout().flush().err());
+    if let Some(error) = delivery_error {
+        diagnostic!("hat: could not write the result to standard output: {error}");
+        if code == 0 {
+            return ExitCode::from(9);
         }
     }
+    ExitCode::from(code)
 }
 
 fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8> {
     let [first, rest @ ..] = args else {
-        println!("{HELP}");
+        output!("{HELP}");
         return Ok(0);
     };
     let mut rest = rest;
@@ -171,20 +209,22 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                 Some("list") => Command::McpList,
                 Some("check") => Command::McpCheck,
                 Some("--help" | "-h") if rest.is_empty() => {
-                    println!("{HELP}");
+                    output!("{HELP}");
                     return Ok(0);
                 }
                 _ => return Err(unexpected(subcommand)),
             }
         }
         Some("--help" | "-h") if rest.is_empty() => {
-            println!("{HELP}");
+            output!("{HELP}");
             return Ok(0);
         }
         Some("--version" | "-V") if rest.is_empty() => {
-            println!("hat {}", env!("CARGO_PKG_VERSION"));
+            output!("hat {}", env!("CARGO_PKG_VERSION"));
             return Ok(0);
         }
+        Some("edit") => Command::Edit,
+        Some("release") => Command::Release,
         Some("create") => Command::Create,
         Some("check") => Command::Check,
         Some("list") => Command::List,
@@ -209,7 +249,7 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
         _ => return Err(unexpected(first)),
     };
     if rest == ["--help"] || rest == ["-h"] {
-        println!("{HELP}");
+        output!("{HELP}");
         return Ok(0);
     }
     let mut options = Options::default();
@@ -225,6 +265,8 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
             | Command::SourceAdd
             | Command::Import
             | Command::Create
+            | Command::Edit
+            | Command::Release
             | Command::Check
             | Command::List
             | Command::Show
@@ -267,7 +309,7 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
             if as_json {
                 report.print("import", &json!({"path":path}), None);
             } else {
-                println!("Imported {path} into {}", dir.display());
+                output!("Imported {path} into {}", dir.display());
             }
             0
         }
@@ -287,7 +329,7 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
             if as_json {
                 report.print("source_add", &json!({"name":name}), None);
             } else {
-                println!("Registered source {name}: {}", path.display());
+                output!("Registered source {name}: {}", path.display());
             }
             0
         }
@@ -309,7 +351,7 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                 report.target = Some(label);
                 report.print(kind, &json!({"changed": changed}), None);
             } else {
-                println!("{message}: {label}");
+                output!("{message}: {label}");
             }
             0
         }
@@ -318,16 +360,16 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
             if as_json {
                 report.print("list", &json!({"hats": hats}), None);
             } else if hats.is_empty() {
-                println!("No hats installed");
+                output!("No hats installed");
             } else {
                 let width = hats
                     .iter()
                     .map(|hat| hat.id.len() + 1 + hat.version.len())
                     .max()
                     .unwrap_or(3);
-                println!("{:<width$}  {:<10}  Locally deprecated", "Hat", "Lifecycle");
+                output!("{:<width$}  {:<10}  Locally deprecated", "Hat", "Lifecycle");
                 for hat in hats {
-                    println!(
+                    output!(
                         "{:<width$}  {:<10}  {}",
                         format!("{}@{}", hat.id, hat.version),
                         hat.lifecycle,
@@ -353,9 +395,9 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                 report.target = Some(label);
                 report.print("show", &hat, None);
             } else {
-                println!("{label}");
-                println!("Lifecycle: {}", hat.summary.lifecycle);
-                println!(
+                output!("{label}");
+                output!("Lifecycle: {}", hat.summary.lifecycle);
+                output!(
                     "Locally deprecated: {}",
                     if hat.summary.locally_deprecated {
                         "yes"
@@ -364,25 +406,25 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                     }
                 );
                 if let Some(description) = &hat.description {
-                    println!("{description}");
+                    output!("{description}");
                 }
                 let runtimes: Vec<_> = hat.runtimes.iter().map(|r| r.name()).collect();
-                println!("Runtimes: {}", runtimes.join(", "));
-                println!("Assets:");
+                output!("Runtimes: {}", runtimes.join(", "));
+                output!("Assets:");
                 for asset in hat.assets {
                     let name = asset.name.map(|n| format!(" ({n})")).unwrap_or_default();
-                    println!("  {}  {}/{}{name}", asset.kind, asset.from, asset.path);
+                    output!("  {}  {}/{}{name}", asset.kind, asset.from, asset.path);
                 }
                 if !hat.capabilities.is_empty() {
-                    println!("Declared capabilities:");
+                    output!("Declared capabilities:");
                     for capability in hat.capabilities {
                         let description = capability
                             .description
                             .map(|d| format!(": {d}"))
                             .unwrap_or_default();
-                        println!("  {}{description}", capability.id);
+                        output!("  {}{description}", capability.id);
                         if !capability.assets.is_empty() {
-                            println!("    Assets: {}", capability.assets.join(", "));
+                            output!("    Assets: {}", capability.assets.join(", "));
                         }
                     }
                 }
@@ -410,7 +452,55 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
             if as_json {
                 report.print("create", &json!({"kind":kind}), None);
             } else {
-                println!("Created {kind} in {}", path.display());
+                output!("Created {kind} in {}", path.display());
+            }
+            0
+        }
+        Command::Edit | Command::Release => {
+            let name = options
+                .positional
+                .as_deref()
+                .and_then(OsStr::to_str)
+                .ok_or_else(|| Error::invalid("a hat name is required"))?;
+            let version = options
+                .to
+                .as_deref()
+                .map(|v| {
+                    v.to_str()
+                        .ok_or_else(|| Error::invalid("--to requires a UTF-8 version"))
+                })
+                .transpose()?;
+            let (dir, id) = core::authoring::Target::personal_copy(name)?;
+            report.target = Some(dir.display().to_string());
+            if matches!(command, Command::Edit) {
+                let file = edit::edit(&dir, &id, as_json)?;
+                if as_json {
+                    report.print("edit", &json!({"id":id, "file":file}), None);
+                } else if let Some(file) = file {
+                    output!(
+                        "Closed {}. Run 'hat release {id}' when your draft is ready.",
+                        dir.join(file).display()
+                    );
+                } else {
+                    output!("Edit cancelled.");
+                }
+            } else {
+                let release = core::release(&dir, &id, version, options.exact)?;
+                if as_json {
+                    report.print("release", &release, None);
+                } else {
+                    let action = if release.changed {
+                        "Released"
+                    } else {
+                        "Already registered"
+                    };
+                    output!(
+                        "{action} {}@{} ({})",
+                        release.id,
+                        release.version,
+                        release.lifecycle
+                    );
+                }
             }
             0
         }
@@ -438,7 +528,7 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                 report.print(verb, &hat, None);
             } else {
                 let action = if checking { "Checked" } else { "Installed" };
-                println!("{action} {}@{}", hat.id, hat.version);
+                output!("{action} {}@{}", hat.id, hat.version);
             }
             0
         }
@@ -485,13 +575,14 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                     selection,
                     changed,
                     session_changes,
+                    diagnostics,
                 } => {
                     let hat = selection.single_hat().expect("operation selects one hat");
                     if as_json {
                         report.source = Some(format!("{}@{}", hat.id, hat.version));
                         report.print(
                             if updating { "update" } else { "use" },
-                            &json!({ "selection": selection, "changed": changed }),
+                            &json!({ "selection": selection, "changed": changed, "session_changes": session_changes }),
                             None,
                         );
                     } else {
@@ -501,12 +592,13 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                             (false, true) => "Applied",
                             (false, false) => "Already applied",
                         };
-                        println!("{action} {}@{}", hat.id, hat.version);
+                        output!("{action} {}@{}", hat.id, hat.version);
                         for placement in &selection.placements {
-                            println!("{}: {}", placement.runtime.name(), placement.path);
+                            output!("{}: {}", placement.runtime.name(), placement.path);
                         }
                         print_session_changes(&session_changes);
                     }
+                    print_diagnostics(&diagnostics);
                     0
                 }
             }
@@ -522,7 +614,7 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
             if as_json {
                 report.print("export", &json!({"output": output.to_string_lossy()}), None);
             } else {
-                println!("Exported pinned hats to {}", output.display());
+                output!("Exported pinned hats to {}", output.display());
             }
             0
         }
@@ -551,15 +643,16 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                     selection,
                     changed,
                     session_changes,
+                    diagnostics,
                 } => {
                     if as_json {
                         report.print(
                             if cleaning { "clean" } else { "sync" },
-                            &json!({ "selection": selection, "changed": changed }),
+                            &json!({ "selection": selection, "changed": changed, "session_changes": session_changes }),
                             None,
                         );
                     } else {
-                        println!(
+                        output!(
                             "{}",
                             if cleaning && changed {
                                 "Removed placements; pinned hats retained"
@@ -574,6 +667,7 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                         print_pinned_hats(&selection.hats);
                         print_session_changes(&session_changes);
                     }
+                    print_diagnostics(&diagnostics);
                     0
                 }
             }
@@ -620,19 +714,21 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                     selection,
                     changed,
                     session_changes,
+                    diagnostics,
                     message,
                 } => {
                     if as_json {
                         report.source = source;
-                        report.print(verb, &json!({ "selection": selection, "apps": apps, "changed": changed, "message": message }), None);
+                        report.print(verb, &json!({ "selection": selection, "apps": apps, "changed": changed, "message": message, "session_changes": session_changes }), None);
                     } else {
-                        println!("{message}");
+                        output!("{message}");
                         if changed {
                             print_hats(&apps);
                             print_placements(&apps);
                             print_session_changes(&session_changes);
                         }
                     }
+                    print_diagnostics(&diagnostics);
                     0
                 }
             }
@@ -669,10 +765,10 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                 report.print(kind, &json!({"servers":rows}), failure);
             } else {
                 if rows.is_empty() {
-                    println!("No MCP servers selected");
+                    output!("No MCP servers selected");
                 }
                 for row in &rows {
-                    println!(
+                    output!(
                         "{}: {} ({}; {}; {})",
                         row.runtime.name(),
                         row.name,
@@ -685,20 +781,20 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                         row.placement
                     );
                     match &row.last_check {
-                        None => println!("  Not checked"),
+                        None => output!("  Not checked"),
                         Some(check) => {
                             let freshness = if check.stale { " (past result)" } else { "" };
-                            println!(
+                            output!(
                                 "  {}: {}{freshness}",
                                 check.checked_at,
                                 check.observation.outcome.replace('_', " ")
                             );
-                            println!(
+                            output!(
                                 "  Authentication observation: {}",
                                 check.observation.authentication.replace('_', " ")
                             );
                             if check.observation.outcome == "success" {
-                                println!(
+                                output!(
                                     "  Tools ({}): {}",
                                     check.observation.tools.len(),
                                     check.observation.tools.join(", ")
@@ -709,7 +805,7 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                 }
             }
             if let Some((reason, action)) = failure {
-                eprintln!("hat: {reason}. {action}");
+                diagnostic!("hat: {reason}. {action}");
                 8
             } else {
                 0
@@ -733,13 +829,13 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
             } else {
                 print_placements(&result.apps);
                 if result.apps.is_empty() {
-                    println!("No hats selected");
+                    output!("No hats selected");
                 } else if result.issues.is_empty() {
-                    println!("No static configuration issues found");
+                    output!("No static configuration issues found");
                 }
             }
             for issue in &result.issues {
-                eprintln!("{}: {}", issue.path, issue.reason);
+                diagnostic!("{}: {}", issue.path, issue.reason);
             }
             code
         }
@@ -760,12 +856,13 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                 report.print("trace", &json!({"uses":uses}), None);
             } else {
                 for r in uses {
-                    println!("{}: {} selects {}", r.runtime.name(), r.hat, r.source_path);
+                    output!("{}: {} selects {}", r.runtime.name(), r.hat, r.source_path);
+                    output!("  {}", r.selection_reason);
                     if r.recorded_outputs.is_empty() {
-                        println!("  Selected, not placed");
+                        output!("  Selected, not placed");
                     }
                     for path in r.recorded_outputs {
-                        println!("  {path}");
+                        output!("  {path}");
                     }
                 }
             }
@@ -792,10 +889,10 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
             if as_json {
                 report.print("history", &json!({"entries":entries}), None);
             } else if entries.is_empty() {
-                println!("No recorded changes");
+                output!("No recorded changes");
             } else {
                 for entry in entries {
-                    println!(
+                    output!(
                         "#{}  {}  {}",
                         entry.sequence,
                         entry.committed_at.as_deref().unwrap_or("Time not recorded"),
@@ -804,7 +901,7 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                     if let Some(hats) = entry.after {
                         print_pinned_hats(&hats);
                     } else {
-                        println!("No hats selected");
+                        output!("No hats selected");
                     }
                 }
             }
@@ -828,10 +925,10 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                         .then(|| ("Some projects need attention.", Error::default_action(code))),
                 );
             } else if projects.is_empty() {
-                println!("No projects with selected hats");
+                output!("No projects with selected hats");
             } else {
-                for row in projects {
-                    println!("{}  {}", row.project.display(), row.state);
+                for row in &projects {
+                    output!("{}  {}", row.project.display(), row.state);
                     if row.apps.is_empty() {
                         if let Some(hats) = &row.hats {
                             print_pinned_hats(hats);
@@ -841,9 +938,11 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                         print_placements(&row.apps);
                         print_versions(&row.apps);
                     }
-                    if let Some(message) = row.diagnostic {
-                        eprintln!("{message}");
-                    }
+                }
+            }
+            for row in &projects {
+                if let Some(message) = &row.diagnostic {
+                    diagnostic!("{message}");
                 }
             }
             code
@@ -866,24 +965,24 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                 });
                 report.print("status", &status, failure);
             } else if status.in_progress {
-                println!("Hat operation in progress in {}", status.project.display());
+                output!("Hat operation in progress in {}", status.project.display());
             } else {
                 print_hats(&status.apps);
-                println!("Project: {}", status.project.display());
+                output!("Project: {}", status.project.display());
                 if let Some(dir) = &status.storage_directory {
-                    println!("Hat data directory: {dir}");
+                    output!("Hat data directory: {dir}");
                 }
                 print_placements(&status.apps);
                 print_versions(&status.apps);
             }
             if let Some(pending) = &status.pending {
-                eprintln!(
+                diagnostic!(
                     "Recovery required for {}. Staging/backup: {}. Run 'hat recover'",
                     pending.operation,
                     pending.backup.display()
                 );
                 if let Some(reason) = &status.record_error {
-                    eprintln!(
+                    diagnostic!(
                         "After recovery, check the project records with 'hat status'. {reason}"
                     );
                 }
@@ -897,7 +996,7 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
             if as_json {
                 report.print("rollback", &json!({ "changed": changed }), None);
             } else {
-                println!(
+                output!(
                     "{}",
                     if changed {
                         "Restored the previous selection"
@@ -914,8 +1013,8 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
                 report.print("recover", &json!({ "operation": recovered }), None);
             } else {
                 match recovered {
-                    Some(operation) => println!("Recovery completed for {operation}"),
-                    None => println!("No recovery required"),
+                    Some(operation) => output!("Recovery completed for {operation}"),
+                    None => output!("No recovery required"),
                 }
             }
             0
@@ -926,14 +1025,20 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
 
 fn print_session_changes(changes: &core::SessionChanges) {
     if changes.claude_code {
-        println!("Start a new Claude Code session to pick up this change.");
+        output!("Start a new Claude Code session to pick up this change.");
     }
     if changes.codex_instructions {
-        println!(
+        output!(
             "To pick up this change, start a new Codex chat. To keep this chat, fully quit Codex, reopen it, and resume the chat."
         );
     } else if changes.codex {
-        println!("Start a new Codex chat to pick up this change.");
+        output!("Start a new Codex chat to pick up this change.");
+    }
+}
+
+fn print_diagnostics(diagnostics: &[core::Diagnostic]) {
+    for entry in diagnostics {
+        diagnostic!("{}: {}", entry.path, entry.reason);
     }
 }
 
@@ -948,13 +1053,13 @@ fn print_hats(apps: &[core::AppStatus]) {
             core::Runtime::ClaudeCode => "Claude Code",
             core::Runtime::Codex => "Codex",
         };
-        println!("{runtime}   {names}");
+        output!("{runtime}   {names}");
     }
 }
 
 fn print_placements(apps: &[core::AppStatus]) {
     for app in apps {
-        println!(
+        output!(
             "{}: {}{}",
             app.runtime.name(),
             match app.state {
@@ -984,7 +1089,7 @@ fn print_versions(apps: &[core::AppStatus]) {
                     } else {
                         "unconfirmed"
                     });
-            println!(
+            output!(
                 "{}  {}  requested: {requested}, locked: {}, applied: {applied}",
                 app.runtime.name(),
                 version.hat,
@@ -1005,7 +1110,7 @@ fn print_pinned_hats(hats: &core::Stacks) {
         } else {
             labels.join(" → ")
         };
-        println!("{}: {names}", runtime.name());
+        output!("{}: {names}", runtime.name());
     }
 }
 
@@ -1044,7 +1149,7 @@ fn print_plan(
         }
     } else {
         if matches!(command, Command::Sync | Command::Clean) {
-            println!("Pinned hats in {}", plan.project.display());
+            output!("Pinned hats in {}", plan.project.display());
             print_pinned_hats(&plan.hats);
         } else if matches!(command, Command::Update) {
             let current = plan
@@ -1052,7 +1157,7 @@ fn print_plan(
                 .as_ref()
                 .and_then(|hats| hats.values().flatten().next())
                 .expect("update requires one selected hat");
-            println!(
+            output!(
                 "{}: {} -> {} in {}",
                 current.id,
                 current.version,
@@ -1060,7 +1165,7 @@ fn print_plan(
                 plan.project.display()
             );
         } else {
-            println!(
+            output!(
                 "{}@{} in {}",
                 plan.hat.id,
                 plan.hat.version,
@@ -1074,7 +1179,7 @@ fn print_plan(
             for (runtime, requests) in &plan.version_requests {
                 for hat in &plan.hats[runtime] {
                     if let Some(request) = requests.get(&hat.id) {
-                        println!(
+                        output!(
                             "{}  {}  requested after selection: {}",
                             runtime.name(),
                             hat.id,
@@ -1085,18 +1190,19 @@ fn print_plan(
             }
         }
         for file in &plan.files {
-            println!("{}: {} {}", file.runtime.name(), file.action, file.path);
+            output!("{}: {} {}", file.runtime.name(), file.action, file.path);
             for server in &file.servers {
-                println!("  {} {}", server.action, server.name);
+                output!("  {} {}", server.action, server.name);
             }
             if !file.content.is_empty() {
-                println!("{}", file.content);
+                output!("{}", file.content);
             }
         }
     }
     for issue in &plan.issues {
-        eprintln!("{}: {}", issue.path, issue.reason);
+        diagnostic!("{}: {}", issue.path, issue.reason);
     }
+    print_diagnostics(&plan.diagnostics);
     plan.exit_code()
 }
 
@@ -1105,7 +1211,13 @@ fn parse(command: Command, args: &[OsString], options: &mut Options) -> Result<(
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--json") => {}
-            Some("--to") if matches!(command, Command::Update) && options.to.is_none() => {
+            Some("--exact") if matches!(command, Command::Release) && !options.exact => {
+                options.exact = true;
+            }
+            Some("--to")
+                if matches!(command, Command::Release | Command::Update)
+                    && options.to.is_none() =>
+            {
                 options.to = Some(required_value(arg, args.next())?.to_owned());
             }
             Some("--check") if matches!(command, Command::Update) && !options.dry_run => {
@@ -1143,6 +1255,8 @@ fn parse(command: Command, args: &[OsString], options: &mut Options) -> Result<(
                         | Command::SourceAdd
                         | Command::Import
                         | Command::Create
+                        | Command::Edit
+                        | Command::Release
                         | Command::Check
                         | Command::List
                         | Command::Show
@@ -1186,6 +1300,8 @@ fn parse(command: Command, args: &[OsString], options: &mut Options) -> Result<(
                     | Command::SourceAdd
                     | Command::Import
                     | Command::Create
+                    | Command::Edit
+                    | Command::Release
                     | Command::Check
                     | Command::Show
                     | Command::Registration(_)
@@ -1206,6 +1322,9 @@ fn parse(command: Command, args: &[OsString], options: &mut Options) -> Result<(
             }
             _ => return Err(unexpected(arg)),
         }
+    }
+    if options.exact && options.to.is_none() {
+        return Err(Error::invalid("--exact requires --to VERSION"));
     }
     if options.all && options.project.is_some() {
         return Err(Error::invalid("--all and --project cannot be combined"));

@@ -1,13 +1,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fmt, fs,
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{MapAccess, SeqAccess, Visitor, value},
+};
 
 use super::{
     Error, Renderer, Result, Runtime,
@@ -15,6 +18,7 @@ use super::{
     fsops::Id,
     mcp,
     plan::{Project, Selection, Stacks},
+    snapshot::Snapshot,
     store::{self, Store},
     workflow::{check_pending, data_outside_project, lock_preview, missing_selection},
 };
@@ -44,17 +48,50 @@ enum Source {
 #[serde(deny_unknown_fields)]
 struct LockedHat {
     source: Source,
-    snapshot: HatVersion,
+    snapshot: Snapshot,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SharedLock {
+    Versioned(VersionedLock),
+    Legacy(Vec<LockedHat>),
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum SharedLock {
-    Versioned {
-        render_version: u32,
-        hats: Vec<LockedHat>,
-    },
-    Legacy(Vec<LockedHat>),
+#[serde(deny_unknown_fields)]
+struct VersionedLock {
+    render_version: u32,
+    hats: Vec<LockedHat>,
+}
+
+impl<'de> Deserialize<'de> for SharedLock {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        struct LockVisitor;
+        impl<'de> Visitor<'de> for LockVisitor {
+            type Value = SharedLock;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an array or a versioned lock object")
+            }
+
+            fn visit_seq<S: SeqAccess<'de>>(
+                self,
+                seq: S,
+            ) -> std::result::Result<Self::Value, S::Error> {
+                Vec::deserialize(value::SeqAccessDeserializer::new(seq)).map(SharedLock::Legacy)
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                VersionedLock::deserialize(value::MapAccessDeserializer::new(map))
+                    .map(SharedLock::Versioned)
+            }
+        }
+        decoder.deserialize_any(LockVisitor)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -124,16 +161,16 @@ impl SharedFile {
                 claude_code: refs(Runtime::ClaudeCode),
                 codex: refs(Runtime::Codex),
             },
-            lock: SharedLock::Versioned {
+            lock: SharedLock::Versioned(VersionedLock {
                 render_version: selected.render_version,
                 hats: unique
                     .into_values()
                     .map(|h| LockedHat {
                         source: Source::Local,
-                        snapshot: h.clone(),
+                        snapshot: Snapshot::from(h),
                     })
                     .collect(),
-            },
+            }),
         })
     }
 
@@ -142,10 +179,10 @@ impl SharedFile {
             (1 | 2, SharedLock::Legacy(entries)) => (Renderer::V1, entries),
             (
                 3,
-                SharedLock::Versioned {
+                SharedLock::Versioned(VersionedLock {
                     render_version,
                     hats,
-                },
+                }),
             ) => (Renderer::from_version(render_version)?, hats),
             (1..=3, _) => {
                 return Err(Error::invalid(format!(
@@ -160,16 +197,17 @@ impl SharedFile {
             }
         };
         let mut lock = BTreeMap::new();
-        for entry in entries {
+        for (index, entry) in entries.into_iter().enumerate() {
+            let fail = |reason| Error::invalid(format!("lock snapshot #{}: {reason}", index + 1));
             let h = entry.snapshot;
-            catalog::validate_id(&h.id)?;
-            Version::parse(&h.version)
-                .map_err(|e| Error::invalid(format!("invalid locked version: {e}")))?;
-            if self.schema_version >= 2 && h.material_digest().is_none() {
-                return Err(Error::invalid(format!(
-                    "missing locked asset digest for {}@{}",
-                    h.id, h.version
-                )));
+            catalog::validate_id(&h.id)
+                .map_err(|_| fail("invalid hat ID; expected namespace/name"))?;
+            Version::parse(&h.version).map_err(|_| fail("invalid locked semantic version"))?;
+            if self.schema_version >= 2
+                && h.material_sha256.is_none()
+                && h.asset_list_sha256.is_none()
+            {
+                return Err(fail("missing locked asset digest"));
             }
             let hashes = [&h.manifest_sha256, &h.instruction_sha256]
                 .into_iter()
@@ -178,19 +216,17 @@ impl SharedFile {
                 .chain(h.skills_sha256.iter())
                 .chain(h.agents.values().map(|agent| &agent.sha256))
                 .chain(h.mcp.values());
-            if hashes.into_iter().any(|hash| {
-                hash.len() != 64
-                    || !hash
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            }) {
-                return Err(Error::invalid(format!(
-                    "invalid locked SHA-256 for {}@{}",
-                    h.id, h.version
-                )));
+            if hashes.into_iter().any(|hash| !sha256(hash)) {
+                return Err(fail("invalid locked SHA-256"));
             }
-            if lock.insert(h.id.clone(), h).is_some() {
-                return Err(Error::invalid("a hat appears more than once in the lock"));
+            if h.sources
+                .values()
+                .any(|source| source.assets.values().any(|hash| !sha256(hash)))
+            {
+                return Err(fail("invalid locked SHA-256 in sources.*.assets"));
+            }
+            if lock.insert(h.id.clone(), HatVersion::from(h)).is_some() {
+                return Err(fail("a hat appears more than once in the lock"));
             }
         }
         let mut used = BTreeSet::new();
@@ -201,21 +237,22 @@ impl SharedFile {
         ] {
             let mut seen = BTreeSet::new();
             let mut stack = Vec::new();
-            for hat in refs {
+            for (index, hat) in refs.into_iter().enumerate() {
                 let pin = lock
                     .get(&hat.id)
                     .filter(|h| h.version == hat.version)
                     .ok_or_else(|| {
                         Error::invalid(format!(
-                            "selection disagrees with lock for {}@{}",
-                            hat.id, hat.version
+                            "selection for {} at #{} disagrees with the lock",
+                            runtime.name(),
+                            index + 1
                         ))
                     })?;
                 if !seen.insert(&pin.id) {
                     return Err(Error::invalid(format!(
-                        "duplicate hat {} in {}",
-                        pin.id,
-                        runtime.name()
+                        "duplicate hat in {} selection at #{}",
+                        runtime.name(),
+                        index + 1
                     )));
                 }
                 used.insert(&pin.id);
@@ -237,6 +274,13 @@ impl SharedFile {
     }
 }
 
+fn sha256(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub(super) fn read(path: &Path) -> Result<SharedSelection> {
     let err = |e| Error::io(4, path.display(), e);
     let file = fs::OpenOptions::new()
@@ -251,13 +295,43 @@ pub(super) fn read(path: &Path) -> Result<SharedSelection> {
             path.display()
         )));
     }
-    let shared: SharedFile = serde_json::from_reader(io::BufReader::new(file)).map_err(|e| {
+    let invalid = |reason: &str| {
         Error::invalid(format!(
-            "invalid shared configuration {}: {e}",
+            "invalid shared configuration {}: {reason}",
             path.display()
         ))
-    })?;
-    shared.into_selection(Id::from_metadata(&metadata))
+    };
+    let shared: SharedFile =
+        serde_json::from_reader(io::BufReader::new(file)).map_err(|error| {
+            let detail = error.to_string();
+            let kind = match error.classify() {
+                serde_json::error::Category::Io => "file read failed",
+                serde_json::error::Category::Syntax => "invalid JSON syntax",
+                serde_json::error::Category::Eof => "incomplete JSON",
+                serde_json::error::Category::Data if detail.starts_with("duplicate ") => {
+                    "duplicate key"
+                }
+                serde_json::error::Category::Data if detail.starts_with("unknown field ") => {
+                    "unknown field"
+                }
+                serde_json::error::Category::Data if detail.starts_with("missing field ") => {
+                    "missing required field"
+                }
+                serde_json::error::Category::Data => "invalid field type or value",
+            };
+            if error.line() > 0 {
+                invalid(&format!(
+                    "{kind} at line {}, column {}",
+                    error.line(),
+                    error.column()
+                ))
+            } else {
+                invalid(kind)
+            }
+        })?;
+    shared
+        .into_selection(Id::from_metadata(&metadata))
+        .map_err(|error| invalid(&error.message).with_action(error.next_action()))
 }
 
 pub(super) fn missing_material(hat: &HatVersion) -> Error {

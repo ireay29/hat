@@ -1,4 +1,8 @@
+mod edit;
+pub(crate) use edit::{editable_files, editor_path};
 mod inspect;
+mod release;
+pub(crate) use release::release;
 mod working_copy;
 pub(super) use working_copy::restore;
 pub(super) mod selection;
@@ -75,9 +79,9 @@ struct Manifest<A = Asset> {
     // Older catalogs accepted arbitrary optional author metadata. Only interpret
     // its documented fields for display; it does not affect version selection.
     #[serde(default)]
-    description: serde_yaml_ng::Value,
+    description: yaml_serde::Value,
     #[serde(default)]
-    capabilities: serde_yaml_ng::Value,
+    capabilities: yaml_serde::Value,
     id: String,
     version: String,
     #[serde(default = "ready")]
@@ -85,7 +89,7 @@ struct Manifest<A = Asset> {
     runtimes: Vec<Runtime>,
     assets: Vec<A>,
     #[serde(default)]
-    sources: serde_yaml_ng::Value,
+    sources: yaml_serde::Value,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -102,6 +106,12 @@ struct FrozenAsset<'a> {
     #[serde(flatten)]
     asset: &'a Asset,
     material_sha256: String,
+}
+
+fn file_material(kind: &str, relative: &[u8], executable: bool, hash: &str) -> Result<String> {
+    Ok(store::digest(&serde_json::to_vec(&(
+        kind, relative, executable, hash,
+    ))?))
 }
 
 impl Manifest {
@@ -128,7 +138,7 @@ impl<A> Manifest<A> {
             .sources
             .get(alias)
             .ok_or_else(|| Error::invalid(format!("undefined source {alias:?}")))?;
-        let source: sources::Registered = serde_yaml_ng::from_value(value.clone())
+        let source: sources::Registered = yaml_serde::from_value(value.clone())
             .map_err(|e| Error::invalid(format!("invalid source {alias:?}: {e}")))?;
         source.validate(alias)?;
         Ok(source)
@@ -158,7 +168,7 @@ fn ready() -> String {
 }
 
 fn parse_manifest<A: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Manifest<A>> {
-    let manifest: Manifest<A> = serde_yaml_ng::from_slice(bytes)
+    let manifest: Manifest<A> = yaml_serde::from_slice(bytes)
         .map_err(|e| Error::invalid(format!("invalid hat.yaml: {e}")))?;
     validate_id(&manifest.id)?;
     Version::parse(&manifest.version)
@@ -233,6 +243,7 @@ struct PreparedHat {
     blobs: BTreeMap<String, Vec<u8>>,
     working_files: WorkingFiles,
     instruction_files: BTreeMap<String, Vec<u8>>,
+    scoped_instructions: Vec<String>,
 }
 
 fn prepare(source: &Path) -> Result<PreparedHat> {
@@ -305,6 +316,7 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
         let mut frozen = Vec::new();
         let mut working_files = WorkingFiles::default();
         let mut instruction_files = BTreeMap::new();
+        let mut scoped_instructions = Vec::new();
         for asset in &assets {
             let shared = roots.get(&asset.from);
             let (asset_root, asset_dir) = shared.map_or((&root, &dir), |((p, d), _)| (p, d));
@@ -349,8 +361,12 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
                     instruction_files.insert(hash.clone(), bytes.clone());
                 }
             }
-            let metadata = (&asset.kind, &resolved_path, executable, &hash);
-            record(store::digest(&serde_json::to_vec(&metadata)?));
+            record(file_material(
+                &asset.kind,
+                &resolved_path,
+                executable,
+                &hash,
+            )?);
             match asset.kind.as_str() {
                 "mcp" => {
                     mcp::Definition::parse(&asset.path, &bytes)?;
@@ -378,6 +394,9 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
                             asset.path
                         )));
                     }
+                    if super::markdown::has_paths(text) {
+                        scoped_instructions.push(key);
+                    }
                     if !instruction.is_empty() {
                         super::separate_instructions(&mut instruction);
                     }
@@ -400,6 +419,7 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
             material_digest,
             working_files,
             instruction_files,
+            scoped_instructions,
         ))
     };
     let snapshot = collect()?;
@@ -418,6 +438,7 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
         material_digest,
         working_files,
         instruction_files,
+        scoped_instructions,
     ) = snapshot;
     let index_bytes = serde_json::to_vec(&index).map_err(|e| Error::new(5, e.to_string()))?;
     let hat = HatVersion {
@@ -440,6 +461,7 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
         blobs,
         working_files,
         instruction_files,
+        scoped_instructions,
     })
 }
 
@@ -460,16 +482,8 @@ pub fn install(source: &Path) -> Result<HatVersion> {
 }
 
 pub(crate) fn install_draft(source: &Path, expected_id: Option<&str>) -> Result<HatVersion> {
-    let PreparedHat {
-        hat,
-        manifest_bytes,
-        instruction,
-        index_bytes,
-        blobs,
-        working_files,
-        instruction_files,
-    } = prepare(source)?;
-    if expected_id.is_some_and(|id| id != hat.id) {
+    let prepared = prepare(source)?;
+    if expected_id.is_some_and(|id| id != prepared.hat.id) {
         return Err(Error::conflict(
             "the working directory now contains a different hat",
         ));
@@ -478,6 +492,22 @@ pub(crate) fn install_draft(source: &Path, expected_id: Option<&str>) -> Result<
     let tx = store
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let hat = install_prepared(source, prepared, &tx)?;
+    tx.commit()?;
+    Ok(hat)
+}
+
+fn install_prepared(source: &Path, prepared: PreparedHat, tx: &Connection) -> Result<HatVersion> {
+    let PreparedHat {
+        hat,
+        manifest_bytes,
+        instruction,
+        index_bytes,
+        blobs,
+        working_files,
+        instruction_files,
+        scoped_instructions,
+    } = prepared;
     let previous: Option<(String, String)> = tx
         .query_row(
             "SELECT manifest, instruction FROM hats WHERE id = ?1 AND version = ?2",
@@ -496,14 +526,14 @@ pub(crate) fn install_draft(source: &Path, expected_id: Option<&str>) -> Result<
                 source.join("hat.yaml").display()
             ))
         };
-        let previous_assets = registered_assets(&tx, &manifest)?;
+        let previous_assets = registered_assets(tx, &manifest)?;
         if manifest != hat.manifest_sha256
             || instruction != hat.instruction_sha256
             || previous_assets.list != hat.asset_list_sha256
         {
             return Err(different_content("content"));
         }
-        if !hat.sources.is_empty() && registered_sources(&tx, &manifest)? != hat.sources {
+        if !hat.sources.is_empty() && registered_sources(tx, &manifest)? != hat.sources {
             return Err(different_content("source content"));
         }
         if let Some(expected) = &hat.skills_sha256 {
@@ -517,12 +547,12 @@ pub(crate) fn install_draft(source: &Path, expected_id: Option<&str>) -> Result<
             if stored.as_ref() != Some(expected) {
                 return Err(different_content("Skill content"));
             }
-            store::blob(&tx, expected)?;
+            store::blob(tx, expected)?;
         }
-        if !hat.agents.is_empty() && agents::registered(&tx, &manifest)? != hat.agents {
+        if !hat.agents.is_empty() && agents::registered(tx, &manifest)? != hat.agents {
             return Err(different_content("Agent content"));
         }
-        if !hat.mcp.is_empty() && registered_mcp(&tx, &manifest)? != hat.mcp {
+        if !hat.mcp.is_empty() && registered_mcp(tx, &manifest)? != hat.mcp {
             return Err(different_content("MCP content"));
         }
         // Earlier explicit-path installations have only their original pins.
@@ -533,15 +563,15 @@ pub(crate) fn install_draft(source: &Path, expected_id: Option<&str>) -> Result<
             return Err(different_content("asset content"));
         }
         for hash in blobs.keys() {
-            store::blob(&tx, hash)?;
+            store::blob(tx, hash)?;
         }
-        store::blob(&tx, &manifest)?;
-        store::blob(&tx, &instruction)?;
+        store::blob(tx, &manifest)?;
+        store::blob(tx, &instruction)?;
     } else {
-        store::put_blob(&tx, &manifest_bytes)?;
-        store::put_blob(&tx, &instruction)?;
+        store::put_blob(tx, &manifest_bytes)?;
+        store::put_blob(tx, &instruction)?;
         for bytes in blobs.values() {
-            store::put_blob(&tx, bytes)?;
+            store::put_blob(tx, bytes)?;
         }
         if !hat.sources.is_empty() {
             tx.execute(
@@ -563,7 +593,7 @@ pub(crate) fn install_draft(source: &Path, expected_id: Option<&str>) -> Result<
             )?;
         }
         if let Some(hash) = &hat.skills_sha256 {
-            store::put_blob(&tx, &index_bytes)?;
+            store::put_blob(tx, &index_bytes)?;
             tx.execute(
                 "INSERT INTO skill_snapshots VALUES (?1, ?2) ON CONFLICT(manifest) DO UPDATE SET snapshot = excluded.snapshot",
                 params![hat.manifest_sha256, hash],
@@ -588,15 +618,18 @@ pub(crate) fn install_draft(source: &Path, expected_id: Option<&str>) -> Result<
         ],
     )?;
     for bytes in instruction_files.values() {
-        store::put_blob(&tx, bytes)?;
+        store::put_blob(tx, bytes)?;
     }
-    let files = store::put_blob(&tx, &serde_json::to_vec(&working_files)?)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO scoped_instructions (manifest, instruction, material, paths) VALUES (?1, ?2, ?3, ?4)",
+        params![hat.manifest_sha256, hat.instruction_sha256, hat.material_digest(), serde_json::to_string(&scoped_instructions)?],
+    )?;
+    let files = store::put_blob(tx, &serde_json::to_vec(&working_files)?)?;
     tx.execute(
         "INSERT OR REPLACE INTO working_files (id, version, digest) VALUES (?1, ?2, ?3)",
         params![hat.id, hat.version, files],
     )?;
-    record_snapshot(&tx, &hat)?;
-    tx.commit()?;
+    record_snapshot(tx, &hat)?;
     Ok(hat)
 }
 
@@ -605,7 +638,7 @@ pub(crate) fn install_draft(source: &Path, expected_id: Option<&str>) -> Result<
 fn record_snapshot(conn: &Connection, hat: &HatVersion) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO local_snapshots (fingerprint) VALUES (?1)",
-        [store::digest(&serde_json::to_vec(hat)?)],
+        [super::snapshot::fingerprint(hat)?],
     )?;
     if let Some(material) = &hat.material_sha256 {
         // A v1 lock identifies a set of compatible installations. Retain a local
@@ -614,7 +647,7 @@ fn record_snapshot(conn: &Connection, hat: &HatVersion) -> Result<()> {
         legacy.material_sha256 = None;
         conn.execute(
             "INSERT OR REPLACE INTO legacy_snapshot_materials (fingerprint, material_digest) VALUES (?1, ?2)",
-            params![store::digest(&serde_json::to_vec(&legacy)?), material],
+            params![super::snapshot::fingerprint(&legacy)?, material],
         )?;
     }
     Ok(())
@@ -638,7 +671,7 @@ pub(super) fn shared_snapshot(
     if let Some(local) = selected.filter(|h| h.material_digest().is_some()) {
         return Ok(Some(local.clone()));
     }
-    let fingerprint = store::digest(&serde_json::to_vec(requested)?);
+    let fingerprint = super::snapshot::fingerprint(requested)?;
     if requested.material_digest().is_none()
         && store.conn.table_exists(None, "legacy_snapshot_materials")?
     {
@@ -653,7 +686,7 @@ pub(super) fn shared_snapshot(
         if let Some(hash) = material {
             let mut local = requested.clone();
             local.material_sha256 = Some(hash);
-            if known_snapshot(&store.conn, &store::digest(&serde_json::to_vec(&local)?))? {
+            if known_snapshot(&store.conn, &super::snapshot::fingerprint(&local)?)? {
                 return Ok(Some(local));
             }
         }
@@ -722,6 +755,13 @@ pub(super) struct Assets {
     pub mcp: Vec<String>,
 }
 
+pub(super) fn pinned_rules(store: &Store, hat: &HatVersion) -> Result<Vec<Rule>> {
+    let bytes = store::blob(&store.conn, &hat.manifest_sha256)?;
+    Ok(parse_manifest::<Rule>(&bytes)
+        .map_err(|e| hat.material_error("hat.yaml", e))?
+        .assets)
+}
+
 pub(super) fn pinned_assets(store: &Store, hat: &HatVersion, runtime: Runtime) -> Result<Assets> {
     let manifest = load_manifest(
         store,
@@ -775,6 +815,87 @@ pub fn registered_ids(conn: &Connection) -> Result<BTreeSet<String>> {
     Ok(query
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn scoped_instructions(
+    store: &Store,
+    hat: &HatVersion,
+    combined: &[u8],
+    sources: &[String],
+) -> Result<Vec<String>> {
+    if let Some(material) = hat.material_digest()
+        && store.conn.table_exists(None, "scoped_instructions")?
+        && let Some(paths) = store.conn.query_row(
+            "SELECT paths FROM scoped_instructions WHERE manifest = ?1 AND instruction = ?2 AND material = ?3",
+            params![hat.manifest_sha256, hat.instruction_sha256, material],
+            |row| row.get::<_, String>(0),
+        ).optional()?
+    {
+        let paths: Vec<String> = serde_json::from_str(&paths)?;
+        if paths.iter().any(|path| !sources.contains(path)) {
+            return Err(Error::new(5, "stored instruction scope disagrees with the pinned asset list"));
+        }
+        return Ok(paths);
+    }
+    // A one-file snapshot still has its original boundary. In older multi-file
+    // snapshots, a header-looking line can also be an example in the body.
+    let text = std::str::from_utf8(combined)
+        .map_err(|_| Error::new(5, "stored instructions are not UTF-8"))?;
+    if sources.len() == 1 {
+        return Ok(if super::markdown::has_paths(text) {
+            sources.to_vec()
+        } else {
+            Vec::new()
+        });
+    }
+    if !super::markdown::has_paths(text)
+        && !text.match_indices('\n').any(|(i, _)| {
+            // The original renderer always left a blank line between files.
+            let prefix = &text[..i];
+            (prefix.ends_with('\n') || prefix.ends_with("\n\r"))
+                && super::markdown::has_paths(&text[i + 1..])
+        })
+    {
+        return Ok(Vec::new());
+    }
+    // v0.1.1 kept individual local files. A later registration may reuse an
+    // unregistered ID and version, so check its pinned material before using them.
+    if let Some(material) = hat.material_digest()
+        && registered_assets(&store.conn, &hat.manifest_sha256)?
+            .material
+            .as_deref()
+            == Some(material)
+        && let Some(files) = WorkingFiles::registered(store, hat)?
+    {
+        let mut joined = Vec::new();
+        let mut scoped = Vec::new();
+        for key in sources {
+            let local = if hat.sources.is_empty() {
+                Some(key.as_str())
+            } else {
+                key.strip_prefix("self/")
+            };
+            let Some(file) = local.and_then(|path| files.get(path)) else {
+                // Earlier catalogs did not keep individual files from shared sources.
+                return Ok(sources.to_vec());
+            };
+            let bytes = store::blob(&store.conn, &file.hash)?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| Error::new(5, "stored instructions are not UTF-8"))?;
+            if super::markdown::has_paths(text) {
+                scoped.push(key.clone());
+            }
+            if !joined.is_empty() {
+                super::separate_instructions(&mut joined);
+            }
+            joined.extend_from_slice(&bytes);
+        }
+        if joined == combined {
+            return Ok(scoped);
+        }
+    }
+    // The boundaries cannot be verified. Do not expand a potentially scoped rule.
+    Ok(sources.to_vec())
 }
 
 pub fn short_name(id: &str) -> &str {
@@ -843,6 +964,13 @@ struct ResolvedEntry {
     locally_deprecated: bool,
 }
 
+struct VersionCandidate {
+    version: Version,
+    manifest: String,
+    instruction: String,
+    locally_deprecated: bool,
+}
+
 fn catalog_versions(conn: &Connection, filter_by_id: bool) -> Result<rusqlite::Statement<'_>> {
     // A read-only command must also work before an older catalog's first write.
     let fields = "SELECT h.version, h.manifest, h.instruction, h.id";
@@ -871,7 +999,7 @@ pub(super) fn registered_name(name: &str, ids: &BTreeSet<String>) -> Result<Stri
     Ok(id.clone())
 }
 
-fn resolve_entry(store: &Store, requested: &str, ids: &BTreeSet<String>) -> Result<ResolvedEntry> {
+pub(super) fn version_request(requested: &str) -> Result<(&str, Option<Version>)> {
     let (name, version) = requested
         .split_once('@')
         .map_or((requested, None), |(name, version)| (name, Some(version)));
@@ -879,31 +1007,57 @@ fn resolve_entry(store: &Store, requested: &str, ids: &BTreeSet<String>) -> Resu
         .map(Version::parse)
         .transpose()
         .map_err(|e| Error::invalid(format!("invalid requested version: {e}")))?;
+    Ok((name, specified))
+}
+
+fn resolve_entry(store: &Store, requested: &str, ids: &BTreeSet<String>) -> Result<ResolvedEntry> {
+    let (name, specified) = version_request(requested)?;
     let id = registered_name(name, ids)?;
+    // Keep the candidate rows and their selected snapshot in the same view, also
+    // for callers that did not already open a catalog transaction.
+    let _snapshot = if store.conn.is_autocommit() {
+        Some(store.conn.unchecked_transaction()?)
+    } else {
+        None
+    };
     let mut query = catalog_versions(&store.conn, true)?;
     let mut rows = query.query([&id])?;
-    let mut best: Option<(Version, ResolvedEntry)> = None;
+    let mut candidates = Vec::new();
     let mut excluded_deprecated = false;
     while let Some(row) = rows.next()? {
+        let locally_deprecated = row.get("locally_deprecated")?;
+        if specified.is_none() && locally_deprecated {
+            excluded_deprecated = true;
+            continue;
+        }
         let version: String = row.get("version")?;
         let parsed = Version::parse(&version)
             .map_err(|e| Error::new(5, format!("stored version {version:?}: {e}")))?;
         if specified.as_ref().is_some_and(|v| v != &parsed) {
             continue;
         }
-        let digest: String = row.get("manifest")?;
-        let assets = registered_assets(&store.conn, &digest)?;
+        candidates.push(VersionCandidate {
+            version: parsed,
+            manifest: row.get("manifest")?,
+            instruction: row.get("instruction")?,
+            locally_deprecated,
+        });
+    }
+    candidates.sort_unstable_by(|left, right| right.version.cmp(&left.version));
+
+    for candidate in candidates {
+        let assets = registered_assets(&store.conn, &candidate.manifest)?;
         let mut hat = HatVersion {
             id: id.clone(),
-            version,
+            version: candidate.version.to_string(),
             material_sha256: if assets.list.is_none() {
                 assets.material
             } else {
                 None
             },
             asset_list_sha256: assets.list,
-            manifest_sha256: digest,
-            instruction_sha256: row.get("instruction")?,
+            manifest_sha256: candidate.manifest,
+            instruction_sha256: candidate.instruction,
             sources: BTreeMap::new(),
             skills_sha256: None,
             agents: agents::Pins::new(),
@@ -916,13 +1070,12 @@ fn resolve_entry(store: &Store, requested: &str, ids: &BTreeSet<String>) -> Resu
             &hat.manifest_sha256,
             hat.asset_list_sha256.as_deref(),
         )?;
-        if manifest.has_shared_assets() {
-            hat.sources = registered_sources(&store.conn, &hat.manifest_sha256)?;
-        }
-        let locally_deprecated = row.get("locally_deprecated")?;
-        if specified.is_none() && (manifest.lifecycle == "deprecated" || locally_deprecated) {
+        if specified.is_none() && manifest.lifecycle == "deprecated" {
             excluded_deprecated = true;
             continue;
+        }
+        if manifest.has_shared_assets() {
+            hat.sources = registered_sources(&store.conn, &hat.manifest_sha256)?;
         }
         if manifest.assets.iter().any(|a| a.kind == "mcp") {
             hat.mcp = registered_mcp(&store.conn, &hat.manifest_sha256)?;
@@ -937,27 +1090,19 @@ fn resolve_entry(store: &Store, requested: &str, ids: &BTreeSet<String>) -> Resu
                 |row| row.get(0),
             )?);
         }
-        if best.as_ref().is_none_or(|(previous, _)| parsed > *previous) {
-            best = Some((
-                parsed,
-                ResolvedEntry {
-                    hat,
-                    manifest,
-                    locally_deprecated,
-                },
-            ));
-        }
+        return Ok(ResolvedEntry {
+            hat,
+            manifest,
+            locally_deprecated: candidate.locally_deprecated,
+        });
     }
-    let (_, hat) = best.ok_or_else(|| {
-        if excluded_deprecated {
-            Error::invalid(format!("all installed versions of {id} are deprecated")).with_action(
-                format!("Specify {id}@VERSION to select an installed version explicitly."),
-            )
-        } else {
-            Error::invalid(format!("no available installed version of {requested:?}"))
-        }
-    })?;
-    Ok(hat)
+    Err(if excluded_deprecated {
+        Error::invalid(format!("all installed versions of {id} are deprecated")).with_action(
+            format!("Specify {id}@VERSION to select an installed version explicitly."),
+        )
+    } else {
+        Error::invalid(format!("no available installed version of {requested:?}"))
+    })
 }
 
 #[derive(Clone, Copy)]

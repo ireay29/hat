@@ -1,8 +1,9 @@
 use super::{DOCS, TestProject, Value, check_output, fs, layer, run};
 use serde_json::json;
 use std::{
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
+    io::{self, Read},
+    os::fd::AsRawFd,
+    process::{Child, ChildStdout, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -15,29 +16,53 @@ struct Server {
 impl Server {
     fn start(mode: &str) -> Self {
         let folder = tempfile::tempdir().unwrap();
-        let mut child = Command::new("python3")
+        let mut command = Command::new("python3");
+        command
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/fixtures/mcp_http_server.py"
             ))
             .arg(mode)
-            .arg(folder.path().join("methods"))
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        assert!(
-            line.starts_with("http://127.0.0.1:") || line.starts_with("https://127.0.0.1:"),
-            "loopback fixture failed to start"
-        );
-        Self {
-            child,
+            .arg(folder.path().join("methods"));
+        Self::launch(&mut command, folder, Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("HTTP fixture ({mode}): {error}"))
+    }
+
+    fn launch(
+        command: &mut Command,
+        folder: tempfile::TempDir,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let mut server = Self {
+            child: command
+                .stdout(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("cannot spawn: {e}"))?,
             folder,
-            url: line.trim().to_owned(),
+            url: String::new(),
+        };
+        let stdout = server.child.stdout.take().expect("piped fixture stdout");
+        let line = read_ready(stdout, timeout)
+            .map_err(|e| format!("cannot read ready notification: {e}"))?;
+        let url = line.trim();
+        if !line.ends_with('\n')
+            || !(url.starts_with("http://127.0.0.1:") || url.starts_with("https://127.0.0.1:"))
+        {
+            let status = server
+                .child
+                .try_wait()
+                .map_err(|e| format!("cannot inspect child: {e}"))?;
+            return Err(match status {
+                Some(status) => {
+                    format!("fixture exited before sending a valid ready notification ({status})")
+                }
+                None => {
+                    "fixture returned no valid ready notification; see its standard error".into()
+                }
+            });
         }
+        server.url = url.to_owned();
+        Ok(server)
     }
 
     fn methods(&self) -> String {
@@ -56,6 +81,84 @@ impl Server {
         run(&p, &["install", DOCS], 0);
         layer(&p, &["use", "docs"], 0);
         p
+    }
+}
+
+fn read_ready(mut stdout: ChildStdout, timeout: Duration) -> io::Result<String> {
+    let started = Instant::now();
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 256];
+    let mut fd = libc::pollfd {
+        fd: stdout.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    while bytes.len() < 4096 {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no ready notification within {timeout:?}"),
+            ));
+        }
+        let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // This pipe has one reader. POSIX read returns available bytes or EOF
+        // as soon as poll signals it, even when there is no newline yet.
+        match unsafe { libc::poll(&mut fd, 1, millis) } {
+            0 => continue,
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            _ => (),
+        }
+        let n = stdout.read(&mut buffer)?;
+        if let Some(end) = buffer[..n].iter().position(|b| *b == b'\n') {
+            bytes.extend_from_slice(&buffer[..=end]);
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..n]);
+    }
+    String::from_utf8(bytes).map_err(|_| io::Error::other("ready notification is not UTF-8"))
+}
+
+#[test]
+fn fixture_startup_has_a_deadline_and_reports_early_exit() {
+    for (script, timeout, expected) in [
+        (
+            "import time; print('partial', end='', flush=True); time.sleep(60)",
+            Duration::from_millis(100),
+            "no ready notification",
+        ),
+        (
+            "raise SystemExit(23)",
+            Duration::from_secs(3),
+            "ready notification",
+        ),
+        (
+            "import socket\nfirst = socket.socket()\nfirst.bind(('127.0.0.1', 0))\nsecond = socket.socket()\nsecond.bind(first.getsockname())",
+            Duration::from_secs(3),
+            "ready notification",
+        ),
+    ] {
+        let start = Instant::now();
+        let mut command = Command::new("python3");
+        let outcome = Server::launch(
+            command.args(["-c", script]),
+            tempfile::tempdir().unwrap(),
+            timeout,
+        );
+        let Err(error) = outcome else {
+            panic!("unexpected ready notification")
+        };
+        assert!(error.contains(expected), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 }
 

@@ -1,9 +1,16 @@
 use std::{
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
 };
 
-use super::{Error, Result, catalog, fsops::Dir, store};
+use super::{
+    Error, Result, catalog,
+    fsops::{Dir, Node},
+    store,
+};
+
+const CLOSET_PARTS: [&str; 4] = ["instructions", "skills", "agents", "mcp"];
 
 pub fn create(name: Option<&str>, kind: &str, destination: Option<&Path>) -> Result<PathBuf> {
     let id = match (kind, name) {
@@ -46,7 +53,56 @@ pub fn create(name: Option<&str>, kind: &str, destination: Option<&Path>) -> Res
     fs::create_dir_all(parent).map_err(io_error)?;
     let parent = fs::canonicalize(parent).map_err(io_error)?;
     let dir = Dir::open(&parent).map_err(io_error)?;
-    if dir.node(leaf).map_err(io_error)?.is_some() {
+    let entry = dir.node(leaf).map_err(io_error)?;
+    if id.is_none()
+        && destination.is_none()
+        && let Some(Node::Directory(expected)) = entry
+    {
+        let closet = dir.branch(Path::new(leaf)).map_err(io_error)?;
+        if closet.id().map_err(io_error)? != expected {
+            return Err(conflict());
+        }
+        let mut missing = Vec::new();
+        for part in CLOSET_PARTS {
+            let part = OsStr::new(part);
+            match closet.node(part).map_err(io_error)? {
+                None => missing.push(part),
+                Some(Node::Directory(_)) => (),
+                Some(_) => {
+                    return Err(Error::conflict(format!(
+                        "{} is not a directory",
+                        target.join(part).display()
+                    ))
+                    .with_action(
+                        "Choose another directory with --dir or move the conflicting entry.",
+                    ));
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Err(conflict());
+        }
+        // An earlier registration or an interrupted create may have left this
+        // standard closet incomplete. Its existing contents belong to the user.
+        for part in missing {
+            match closet.mkdir(part, 0o700) {
+                Ok(()) => (),
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        && matches!(
+                            closet.node(part).map_err(io_error)?,
+                            Some(Node::Directory(_))
+                        ) => {}
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        if !matches!(dir.node(leaf).map_err(io_error)?, Some(Node::Directory(actual)) if expected == actual)
+        {
+            return Err(conflict());
+        }
+        return Ok(parent.join(leaf));
+    }
+    if entry.is_some() {
         return Err(conflict());
     }
     // Publish a complete directory in one exclusive rename, including when two
@@ -74,7 +130,7 @@ assets:
         );
         fs::write(staging.path().join("hat.yaml"), manifest).map_err(io_error)?;
     } else {
-        for subdir in ["instructions", "skills", "agents", "mcp"] {
+        for subdir in CLOSET_PARTS {
             fs::create_dir(staging.path().join(subdir)).map_err(io_error)?;
         }
     }

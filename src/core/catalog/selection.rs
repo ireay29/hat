@@ -13,7 +13,7 @@ use crate::core::{
 #[serde(try_from = "RawRule")]
 pub(in crate::core) struct Rule {
     pub(super) from: String,
-    kind: String,
+    pub(super) kind: String,
     selection: Selection,
 }
 
@@ -139,6 +139,24 @@ impl Rule {
             && self.kind == kind
             && group_path(kind, path)
             && matches!(&self.selection, Selection::All { exclude } if !exclude.contains(path))
+    }
+
+    pub(in crate::core) fn reason(
+        &self,
+        source: &str,
+        kind: &str,
+        path: &str,
+    ) -> Option<&'static str> {
+        if self.from != source || self.kind != kind {
+            return None;
+        }
+        match &self.selection {
+            Selection::Path(selected) if selected == path => Some("Listed by path in hat.yaml"),
+            Selection::All { exclude } if group_path(kind, path) && !exclude.contains(path) => {
+                Some("Included by all: true in hat.yaml")
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn expand(&self, root: &Dir, assets: &mut Vec<Asset>) -> Result<()> {

@@ -53,16 +53,19 @@ impl Artifact {
     }
 
     fn matches(&self, directory: &Dir, name: &OsStr) -> io::Result<bool> {
-        match self {
-            Self::File(expected) => Ok(
-                matches!(directory.entry(Path::new(name))?, Some(Entry::File(file)) if file.stamp == *expected),
-            ),
-            Self::SharedFile { stamp, mode } => Ok(
-                matches!(directory.entry(Path::new(name))?,Some(Entry::File(file)) if file.stamp==*stamp && file.mode==*mode),
-            ),
-            Self::Directory(expected) => {
-                Ok(matches!(directory.node(name)?, Some(Node::Directory(id)) if id == *expected))
+        match (self, directory.node(name)?) {
+            (Self::File(stamp) | Self::SharedFile { stamp, .. }, Some(Node::File(id)))
+                if stamp.id == id =>
+            {
+                let actual = directory.read_digest(name, id)?;
+                Ok(actual.stamp == *stamp
+                    && match self {
+                        Self::SharedFile { mode, .. } => actual.mode & 0o777 == *mode,
+                        _ => true,
+                    })
             }
+            (Self::Directory(expected), Some(Node::Directory(id))) => Ok(id == *expected),
+            _ => Ok(false),
         }
     }
 }
@@ -85,10 +88,15 @@ struct Step {
     slot: String,
     directory: bool,
     planned_sha256: Option<String>,
+    // Legacy journals only recorded the identity after writing the slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    planned_mode: Option<u32>,
     #[serde(default)]
     executable: bool,
     expected: Option<Artifact>,
     attempted: bool,
+    #[serde(default)]
+    create_recovered: bool,
     #[serde(default)]
     action: Option<Action>,
     #[serde(default)]
@@ -157,6 +165,29 @@ impl Journal {
             {
                 return Err("invalid shared configuration recovery record".into());
             }
+            if let Some(mode) = step.planned_mode {
+                let contents_valid = if step.directory {
+                    mode == 0o755 && step.planned_sha256.is_none()
+                } else {
+                    step.planned_sha256.as_ref().is_some_and(|hash| {
+                        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                };
+                if mode & !0o777 != 0 || self.action(step) == Action::Remove || !contents_valid {
+                    return Err(format!("invalid staged entry recipe for {:?}", step.path));
+                }
+            }
+            if step.create_recovered
+                && (self.committed
+                    || self.action(step) != Action::Create
+                    || !step.attempted
+                    || step.planned_mode.is_none())
+            {
+                return Err(format!(
+                    "invalid create recovery record for {:?}",
+                    step.path
+                ));
+            }
             if !valid_path || step.slot != format!("entry-{index}") {
                 return Err(format!("invalid operation step for {:?}", step.path));
             }
@@ -211,9 +242,11 @@ impl Journal {
             slot: format!("entry-{}", self.steps.len()),
             directory,
             planned_sha256: None,
+            planned_mode: None,
             executable: false,
             expected,
             attempted: false,
+            create_recovered: false,
             action: Some(action),
             displaced: None,
         });
@@ -256,7 +289,11 @@ impl Journal {
         match project.dir.node(OsStr::new(&self.work))? {
             None => Ok(None),
             Some(Node::Directory(id)) if Some(id) == self.work_id => {
-                project.checked_dir(&self.work, id).map(Some)
+                let dir = project.checked_dir(&self.work, id)?;
+                if !matches!(dir.owned_permissions()?, Some(0o500 | 0o700)) {
+                    return Err(io::Error::other("staging directory is not private"));
+                }
+                Ok(Some(dir))
             }
             _ => Err(io::Error::other(
                 "cannot verify the identity of the staging directory",
@@ -349,6 +386,7 @@ pub fn apply(
     for (path, expected) in &plan.parents {
         if expected.is_none() {
             journal.add(path, true, None, Action::Create);
+            journal.steps.last_mut().unwrap().planned_mode = Some(0o755);
         }
     }
     for output in &plan.files {
@@ -370,6 +408,11 @@ pub fn apply(
                 step.shared = output.mcp.clone();
                 step.planned_sha256 = Some(digest(output.bytes()));
                 step.executable = output.executable;
+                step.planned_mode = Some(match &output.previous {
+                    super::plan::PreviousOutput::File { mode, .. } if output.mcp.is_some() => *mode,
+                    _ if step.executable => 0o700,
+                    _ => 0o600,
+                });
                 step.displaced = old;
             }
             "remove" => {
@@ -521,8 +564,11 @@ fn prepare_use_step(
         .map_err(|e| Error::io(6, &journal.work, e))?;
     let step = &mut journal.steps[index];
     let slot = OsStr::new(&step.slot);
+    let mode = step
+        .planned_mode
+        .expect("new stage has recorded permissions");
     let artifact = if step.directory {
-        work.mkdir(slot, 0o755)
+        work.mkdir(slot, mode as libc::mode_t)
             .map_err(|e| Error::io(6, &step.path, e))?;
         let id = work
             .branch(Path::new(slot))
@@ -535,11 +581,6 @@ fn prepare_use_step(
             .iter()
             .find(|f| f.path == step.path)
             .expect("planned output");
-        let mode = match &output.previous {
-            super::plan::PreviousOutput::File { mode, .. } if output.mcp.is_some() => *mode,
-            _ if step.executable => 0o700,
-            _ => 0o600,
-        };
         let stamp = work
             .write_new(slot, output.bytes(), mode)
             .map_err(|e| Error::io(6, &step.path, e))?;
@@ -549,6 +590,7 @@ fn prepare_use_step(
             Artifact::File(stamp)
         }
     };
+    checkpoint(&format!("after-stage-write:{}", step.path))?;
     step.expected = Some(artifact);
     store.save(&project.path, journal)
 }
@@ -1125,8 +1167,11 @@ pub fn settle(store: &Store, project: &Project, journal: &mut Journal) -> Result
     let work = journal
         .work_dir(project)
         .map_err(|e| journal.recovery_error(project, e))?;
-    let mut problems = Vec::new();
+    let mut problems: Vec<(String, String)> = Vec::new();
     for index in (0..journal.steps.len()).rev() {
+        if journal.steps[index].create_recovered {
+            continue;
+        }
         if work.is_some() {
             journal
                 .working(project)
@@ -1139,24 +1184,25 @@ pub fn settle(store: &Store, project: &Project, journal: &mut Journal) -> Result
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => {
-                    problems.push(format!(
-                        "{} ({}): {}",
-                        journal.steps[index].path, journal.steps[index].slot, error
-                    ));
+                    let step = &journal.steps[index];
+                    problems.push((step.path.clone(), format!("({}): {error}", step.slot)));
                     continue;
                 }
             }
         }
         let step = &journal.steps[index];
-        // A recovered shared config may now hold user-owned settings in a
-        // directory that the interrupted first application created.
-        if !journal.committed
+        let undoing_create = !journal.committed && journal.action(step) == Action::Create;
+        // An unresolved child may still need this directory, and a repaired
+        // shared config can leave user-owned settings here.
+        if undoing_create
             && step.directory
-            && journal.action(step) == Action::Create
-            && journal.steps.iter().any(|s| {
-                s.repair.as_ref().is_some_and(|r| r.finished)
-                    && Path::new(&s.path).starts_with(&step.path)
-            })
+            && (problems
+                .iter()
+                .any(|(path, _)| Path::new(path).starts_with(&step.path))
+                || journal.steps.iter().any(|s| {
+                    s.repair.as_ref().is_some_and(|r| r.finished)
+                        && Path::new(&s.path).starts_with(&step.path)
+                }))
         {
             continue;
         }
@@ -1174,11 +1220,24 @@ pub fn settle(store: &Store, project: &Project, journal: &mut Journal) -> Result
             }
         };
         if let Err(e) = result {
-            problems.push(format!("{} ({}): {e}", step.path, step.slot));
+            problems.push((step.path.clone(), format!("({}): {e}", step.slot)));
+        } else if undoing_create && step.attempted && step.planned_mode.is_some() {
+            // Record the completed undo before a later step may remove its parent.
+            let path = step.path.clone();
+            journal.steps[index].create_recovered = true;
+            store
+                .save(&project.path, journal)
+                .map_err(|e| journal.recovery_error(project, e))?;
+            checkpoint(&format!("after-recover-create:{path}"))
+                .map_err(|e| journal.recovery_error(project, e))?;
         }
     }
     if !problems.is_empty() {
-        return Err(journal.recovery_error(project, problems.join("; ")));
+        let details = problems
+            .into_iter()
+            .map(|(path, error)| format!("{path} {error}"))
+            .collect::<Vec<_>>();
+        return Err(journal.recovery_error(project, details.join("; ")));
     }
     if let Some(work) = work {
         let empty = work
@@ -1203,6 +1262,49 @@ pub fn settle(store: &Store, project: &Project, journal: &mut Journal) -> Result
 }
 
 fn cleanup_slot(work: Option<&Dir>, step: &Step) -> io::Result<()> {
+    if let (Some(work), Some(mode)) = (work, step.planned_mode)
+        && step.expected.is_none()
+        && !step.attempted
+    {
+        let slot = OsStr::new(&step.slot);
+        let Some(entry) = work.node(slot)? else {
+            return Ok(());
+        };
+        if work.is_private_reservation(0o700)? {
+            match (entry, step.directory) {
+                (Node::File(id), false) => {
+                    let actual = work.read_digest(slot, id)?;
+                    if actual.privately_owned
+                        && actual.mode == mode
+                        && step.planned_sha256.as_ref() == Some(&actual.stamp.sha256)
+                    {
+                        return work.unlink(slot, false);
+                    }
+                }
+                (Node::Directory(id), true) => {
+                    let directory = work.branch(Path::new(slot))?;
+                    // mkdir applies the writer's umask. A recognized empty slot
+                    // can have fewer permissions than the requested mode.
+                    if directory.id()? == id
+                        && directory
+                            .owned_permissions()?
+                            .is_some_and(|actual| actual & !mode == 0)
+                        && directory.empty()?
+                    {
+                        return clean_artifact(
+                            Some(work),
+                            &step.slot,
+                            Some(&Artifact::Directory(id)),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Err(io::Error::other(
+            "staged entry no longer matches the recorded plan; kept it",
+        ));
+    }
     clean_artifact(work, &step.slot, step.expected.as_ref())
 }
 
@@ -1242,8 +1344,28 @@ fn undo_use(
     };
     let parent = match journal.parent(project, &step.path) {
         Ok(parent) => parent,
-        // An earlier recovery may already have removed the parent directories it created.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // A pre-existing ancestor must still be at its recorded path.
+            for (directory, id) in &journal.parents {
+                if Path::new(&step.path).starts_with(directory) {
+                    project.checked_dir(directory, *id).map_err(|error| {
+                        io::Error::other(format!(
+                            "pre-existing parent {directory:?} changed: {error}"
+                        ))
+                    })?;
+                }
+            }
+            // Older recovery attempts could already have removed a created
+            // parent. New journals record each completed undo before that move.
+            return if step.planned_mode.is_none() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "created parent {:?} is missing",
+                    parent_dir(&step.path)
+                )))
+            };
+        }
         Err(e) => return Err(e),
     };
     let name = base_name(&step.path);

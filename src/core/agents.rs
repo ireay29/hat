@@ -37,7 +37,7 @@ fn valid_name(name: &str) -> bool {
 
 impl Definition {
     pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
-        let mut value: Self = serde_yaml_ng::from_slice(bytes)
+        let mut value: Self = yaml_serde::from_slice(bytes)
             .map_err(|e| Error::invalid(format!("{path}: invalid Agent definition: {e}")))?;
         if value.name.is_empty() {
             value.name = Path::new(path)
@@ -58,6 +58,10 @@ impl Definition {
         }
         Ok(value)
     }
+}
+
+fn claude_name(name: &str) -> bool {
+    valid_name(name) && !name.starts_with('-') && name.len() <= 256
 }
 
 impl AgentPin {
@@ -85,8 +89,13 @@ impl AgentPin {
         ]);
         let text = match runtime {
             Runtime::ClaudeCode => {
+                if !claude_name(&agent.name) {
+                    return Err(Error::invalid(format!(
+                        "{source}: Claude Code Agent name must not start with a hyphen or exceed 256 characters"
+                    )));
+                }
                 let header =
-                    serde_yaml_ng::to_string(&fields).map_err(|e| Error::new(5, e.to_string()))?;
+                    yaml_serde::to_string(&fields).map_err(|e| Error::new(5, e.to_string()))?;
                 format!("---\n{header}---\n{}", agent.instructions)
             }
             Runtime::Codex => {
@@ -128,6 +137,11 @@ impl Runtime {
         struct Header {
             name: String,
         }
+        #[derive(Deserialize)]
+        struct ClaudeHeader {
+            name: String,
+            description: String,
+        }
         for file in dir.names()? {
             let path = Path::new(&file);
             let node = dir.node(path.as_os_str())?;
@@ -148,22 +162,21 @@ impl Runtime {
             let Ok(text) = std::str::from_utf8(&content.bytes) else {
                 continue;
             };
-            let header: Option<Header> = match self {
-                Self::Codex => toml::from_str(text).ok(),
-                Self::ClaudeCode => {
-                    let mut lines = text.lines();
-                    if lines.next() != Some("---") {
-                        continue;
-                    }
-                    let yaml = lines
-                        .take_while(|line| *line != "---")
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    serde_yaml_ng::from_str(&yaml).ok()
-                }
+            let name = match self {
+                Self::Codex => toml::from_str::<Header>(text)
+                    .ok()
+                    .map(|header| header.name),
+                Self::ClaudeCode => super::markdown::frontmatter(text)
+                    .ok()
+                    .flatten()
+                    .and_then(|yaml| yaml_serde::from_str::<ClaudeHeader>(yaml).ok())
+                    .filter(|header| {
+                        claude_name(&header.name) && !header.description.trim().is_empty()
+                    })
+                    .map(|header| header.name),
             };
-            if let Some(header) = header {
-                found.push((header.name, relative));
+            if let Some(name) = name {
+                found.push((name, relative));
             }
         }
         Ok(())

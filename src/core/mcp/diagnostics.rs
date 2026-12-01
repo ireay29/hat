@@ -72,17 +72,18 @@ fn targets(
     let mut result = Vec::new();
     let renderer = Renderer::from_version(selection.render_version)?;
     for &runtime in runtimes {
-        let ownership = selection
+        let recorded = selection
             .placements
             .iter()
-            .find(|p| p.runtime == runtime && p.mcp.is_some())
-            .and_then(|p| p.mcp.as_ref());
-        let entries = if ownership.is_some() {
-            match project.dir.entry(Path::new(runtime.mcp_path())) {
+            .find(|p| p.runtime == runtime && p.mcp.is_some());
+        let ownership = recorded.and_then(|p| p.mcp.as_ref());
+        let entries = if let Some(recorded) = recorded {
+            match super::placed_config(project, selection, recorded) {
                 Ok(Some(Entry::File(file))) => {
                     Document::parse(runtime, Some(&file.bytes)).map(Some)
                 }
                 Ok(None) => Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 _ => Err(Error::conflict("cannot safely read MCP configuration")),
             }
         } else {

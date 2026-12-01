@@ -6,9 +6,26 @@ fail() {
     exit 1
 }
 
+# SHA-256 of the executable inside each published Apple Silicon release ZIP.
+is_published_binary() {
+    checksum=$(shasum -a 256 < "$1") || return 1
+    case "${checksum%% *}" in
+        975d11d5e957a73884dbc19eb33f802ee7b9210ef13263d048dd6b41d4dfb6d2) return 0 ;; # 0.1.0
+        cb955bcfc62f14b7c1b7cb3cfc32e6391be50baf00474a013672285aadf055a5) return 0 ;; # 0.1.1
+        b1d77ec0df88f1716dabcc5a89d5bc0cffbe99fbf99b8ace43db17273f9875b6) return 0 ;; # 1.0.0
+        *) return 1 ;;
+    esac
+}
+
 main() {
-    version=0.1.1
-    zip_sha256=b0ae79dc9cf7ed1c46c9b74f30438e42a114181f21f5e2ce032cb10f6c78d68f
+    upgrade=false
+    case "$#:${1:-}" in
+        0:) ;;
+        1:--upgrade) upgrade=true ;;
+        *) fail 'Usage: sh install.sh [--upgrade]' ;;
+    esac
+    version=1.0.0
+    zip_sha256=f8c042bc0793906c4f91cc9e1dae210b706e3779ad2a15d977e000ca4cf7f2d5
     url="https://github.com/ireay29/hat/releases/download/v$version/hat-$version-macos-arm64.zip"
 
     case "$(uname -sm)" in
@@ -27,7 +44,7 @@ main() {
     trap 'rm -rf "$stage"' 0
     trap 'exit 1' HUP INT TERM
 
-    curl -fsSL "$url" -o "$stage/hat.zip"
+    curl -fsSL "$url" -o "$stage/hat.zip" || fail 'Could not download the release ZIP.'
     checksum=$(shasum -a 256 < "$stage/hat.zip")
     [ "${checksum%% *}" = "$zip_sha256" ] || fail 'The downloaded ZIP failed its SHA-256 check.'
 
@@ -38,9 +55,13 @@ main() {
 
     # Publish the verified executable in one step, even if two installers run at once.
     if ! ln "$stage/hat" "$bin_dir" 2>/dev/null; then
-        if [ -L "$destination" ] || [ ! -f "$destination" ] || [ ! -x "$destination" ] ||
-            ! cmp -s "$stage/hat" "$destination"; then
-            fail "Could not install $destination. Check the directory permissions or move any existing hat executable before retrying."
+        [ ! -L "$destination" ] && [ -f "$destination" ] && [ -x "$destination" ] ||
+            fail "Expected a regular executable at $destination."
+        if ! cmp -s "$stage/hat" "$destination"; then
+            is_published_binary "$destination" ||
+                fail "Unrecognized executable at $destination. Move it aside yourself before installing Hat."
+            [ "$upgrade" = true ] || fail "Use --upgrade to replace the earlier Hat release at $destination."
+            mv -fh "$stage/hat" "$destination" || fail "Could not replace $destination."
         fi
     fi
 
@@ -51,5 +72,4 @@ main() {
     fi
 }
 
-# Run only after the complete function has been read when this script is piped to sh.
-main
+main "$@"

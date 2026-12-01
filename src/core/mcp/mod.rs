@@ -60,7 +60,7 @@ pub struct HttpDefinition {
 
 impl Definition {
     pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
-        let mut def: Self = serde_yaml_ng::from_slice(bytes).map_err(|_| {
+        let mut def: Self = yaml_serde::from_slice(bytes).map_err(|_| {
             Error::invalid(format!("{path}: expected a stdio MCP definition with command or an http MCP definition with url"))
         })?;
         let name = match &mut def {
@@ -386,6 +386,25 @@ impl Ownership {
             .and_then(|doc| self.check(runtime, &doc))
             .is_ok()
     }
+}
+
+pub(super) fn placed_config(
+    project: &super::plan::Project,
+    selection: &super::plan::Selection,
+    placement: &super::plan::Placement,
+) -> std::io::Result<Option<super::fsops::Entry>> {
+    use super::plan::{base_name, parent_dir};
+    if project.id != selection.root {
+        return Err(std::io::Error::other("project directory identity changed"));
+    }
+    let parent = parent_dir(&placement.path);
+    let id = selection
+        .parents
+        .get(parent)
+        .ok_or_else(|| std::io::Error::other("missing MCP parent directory identity"))?;
+    project
+        .checked_dir(parent, *id)?
+        .entry(std::path::Path::new(base_name(&placement.path)))
 }
 
 #[derive(Debug, Serialize)]

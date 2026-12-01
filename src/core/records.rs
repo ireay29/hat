@@ -2,7 +2,9 @@ use super::{
     Result, catalog,
     plan::{Project, Selection, Stacks},
     store::{self, Store},
-    workflow::{AppStatus, app_statuses, data_outside_project, known_ids, lock_preview},
+    workflow::{
+        AppStatus, app_statuses, data_outside_project, known_ids, lock_preview, pending_recovery,
+    },
 };
 use serde::Serialize;
 use std::{
@@ -105,7 +107,7 @@ fn inspect_project(store: &Store, path: &Path) -> Result<Option<ProjectOverview>
     let Some(selected) = store.selection(path)? else {
         return Ok(None);
     };
-    let pending = store.operation(path)?.is_some();
+    let pending = store.operation(path)?;
     let mut apps = Vec::new();
     let mut diagnostic = None;
     let state = match project {
@@ -123,19 +125,25 @@ fn inspect_project(store: &Store, path: &Path) -> Result<Option<ProjectOverview>
             };
             match inspect() {
                 Ok(result) => apps = result,
-                Err(e) if pending => diagnostic = Some(e.message),
+                Err(e) if pending.is_some() => diagnostic = Some(e.message),
                 Err(e) => return Err(e),
             }
             "selected"
         }
     };
+    let state = if let Some(journal) = pending.as_ref().filter(|_| state != "in_progress") {
+        let recovery = pending_recovery(path, journal).message;
+        diagnostic = Some(match diagnostic {
+            Some(error) => format!("{recovery}\n{error}"),
+            None => recovery,
+        });
+        "recovery_required"
+    } else {
+        state
+    };
     Ok(Some(ProjectOverview {
         project: path.into(),
-        state: if pending && state != "in_progress" {
-            "recovery_required"
-        } else {
-            state
-        },
+        state,
         hats: Some(selected.hats),
         apps,
         diagnostic,

@@ -11,11 +11,13 @@ use super::{
     Renderer, Runtime,
     catalog::HatVersion,
     error::{Error, Result},
-    fsops::{Dir, Entry, Id, Node, Stamp},
+    fsops::{Dir, Entry, FilenameRules, Id, Node, Stamp},
     mcp,
     store::{Store, blob},
 };
 use crate::adapters::{claude_code, codex};
+
+mod destinations;
 
 impl Runtime {
     pub(crate) fn output(self) -> &'static str {
@@ -314,6 +316,12 @@ pub struct Issue {
 }
 
 #[derive(Debug, Serialize)]
+pub struct Diagnostic {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Plan {
     #[serde(rename = "render_version")]
     pub(super) renderer: Renderer,
@@ -326,6 +334,8 @@ pub struct Plan {
     pub version_requests: VersionRequests,
     pub version_requests_changed: bool,
     pub issues: Vec<Issue>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<Diagnostic>,
     #[serde(skip)]
     pub parents: BTreeMap<String, Option<Id>>,
     #[serde(skip)]
@@ -354,6 +364,7 @@ pub struct Project {
     pub path: PathBuf,
     pub dir: Dir,
     pub id: Id,
+    filenames: FilenameRules,
 }
 
 impl Project {
@@ -361,7 +372,13 @@ impl Project {
         let path = fs::canonicalize(path).map_err(|e| Error::io(2, path.display(), e))?;
         let dir = Dir::open(&path).map_err(|e| Error::io(2, path.display(), e))?;
         let id = dir.id().map_err(|e| Error::io(2, path.display(), e))?;
-        Ok(Self { path, dir, id })
+        let filenames = dir.filename_rules();
+        Ok(Self {
+            path,
+            dir,
+            id,
+            filenames,
+        })
     }
 
     pub fn check(&self) -> io::Result<()> {
@@ -536,6 +553,7 @@ pub(super) fn make_with_renderer(
             .collect(),
         files: Vec::new(),
         issues: Vec::new(),
+        diagnostics: Vec::new(),
         parents: BTreeMap::new(),
     };
     if let Err(e) = project.check() {
@@ -779,6 +797,21 @@ pub(super) fn make_with_renderer(
             }
         }
     }
+    let paths = plan
+        .files
+        .iter()
+        .filter(|file| matches!(file.action, "create" | "replace" | "keep"))
+        .map(|file| file.path.as_str());
+    plan.issues.extend(destinations::conflicts(
+        paths,
+        |path| project.filenames.key(path),
+        |first, second| {
+            plan.parents
+                .get(first)
+                .and_then(|id| *id)
+                .is_some_and(|id| plan.parents.get(second) == Some(&Some(id)))
+        },
+    ));
     Ok(plan)
 }
 
@@ -791,6 +824,7 @@ fn plan_assets(
 ) -> Result<(Vec<u8>, Vec<InstructionSource>)> {
     let mut combined = Vec::new();
     let mut sources = Vec::new();
+    let mut scoped = Vec::new();
     let mut owners = BTreeMap::new();
     for hat in &plan.hats[&runtime].clone() {
         let assets = match super::catalog::pinned_assets(store, hat, runtime) {
@@ -802,18 +836,21 @@ fn plan_assets(
             Err(error) => return Err(error),
         };
         if !assets.instructions.is_empty() {
-            plan.renderer.append_instructions(
-                &mut combined,
-                &blob(&store.conn, &hat.instruction_sha256)
-                    .map_err(|e| hat.material_error(&assets.instructions.join(", "), e))?,
+            let bytes = blob(&store.conn, &hat.instruction_sha256)
+                .map_err(|e| hat.material_error(&assets.instructions.join(", "), e))?;
+            scoped.extend(
+                super::catalog::scoped_instructions(store, hat, &bytes, &assets.instructions)?
+                    .iter()
+                    .map(|key| hat.asset_label(key)),
             );
+            plan.renderer.append_instructions(&mut combined, &bytes);
             sources.extend(assets.instructions.into_iter().map(|p| source(hat, p)));
         }
         for asset in assets.agents {
             let pin = &hat.agents[&asset];
             let path = pin.output(runtime);
             let owner = format!("{}@{} ({})", hat.id, hat.version, hat.asset_label(&asset));
-            if let Some(previous) = owners.insert(project.dir.filename_key(&path), owner.clone()) {
+            if let Some(previous) = owners.insert(project.filenames.key(&path), owner.clone()) {
                 plan.issue(
                     path,
                     3,
@@ -821,6 +858,18 @@ fn plan_assets(
                 );
                 continue;
             }
+            let bytes = match plan.renderer.agent(pin, &store.conn, &asset, runtime) {
+                Ok(bytes) => bytes,
+                Err(error) if error.code == 2 => {
+                    plan.issue(
+                        hat.asset_label(&asset),
+                        2,
+                        format!("{}: {}", runtime.name(), error.message),
+                    );
+                    continue;
+                }
+                Err(error) => return Err(hat.material_error(&asset, error)),
+            };
             plan_output(
                 plan,
                 project,
@@ -828,10 +877,7 @@ fn plan_assets(
                 Output {
                     runtime,
                     path: &path,
-                    bytes: plan
-                        .renderer
-                        .agent(pin, &store.conn, &asset, runtime)
-                        .map_err(|e| hat.material_error(&asset, e))?,
+                    bytes,
                     executable: false,
                     sources: vec![source(hat, asset)],
                     input: None,
@@ -845,9 +891,7 @@ fn plan_assets(
                 let name = super::catalog::short_name(&skill);
                 let root = format!("{}/{name}", runtime.skill_dir());
                 let owner = format!("{}@{} ({})", hat.id, hat.version, hat.asset_label(&skill));
-                if let Some(previous) =
-                    owners.insert(project.dir.filename_key(&root), owner.clone())
-                {
+                if let Some(previous) = owners.insert(project.filenames.key(&root), owner.clone()) {
                     plan.issue(
                         format!("{root}/SKILL.md"),
                         3,
@@ -859,6 +903,18 @@ fn plan_assets(
                 let files = index
                     .get(&skill)
                     .ok_or_else(|| Error::new(5, format!("missing stored Skill {skill}")))?;
+                match super::skills::validate_placement(store, files, runtime, &project.filenames) {
+                    Ok(()) => (),
+                    Err(error) if error.code == 2 => {
+                        plan.issue(
+                            hat.asset_label(&skill),
+                            2,
+                            format!("{}: {}", runtime.name(), error.message),
+                        );
+                        continue;
+                    }
+                    Err(error) => return Err(hat.material_error(&skill, error)),
+                }
                 for (relative, file) in files {
                     plan_output(
                         plan,
@@ -877,6 +933,14 @@ fn plan_assets(
                     )?;
                 }
             }
+        }
+    }
+    if runtime == Runtime::Codex || sources.len() > 1 {
+        for path in scoped {
+            plan.issue(path, 2, format!(
+                "{} cannot preserve this instruction's paths scope in the generated instruction file",
+                runtime.name()
+            ));
         }
     }
     Ok((combined, sources))
@@ -962,6 +1026,14 @@ fn plan_output(
         mut sources,
         input,
     } = output;
+    let destination = Path::new(path);
+    if runtime.is_agent_path(destination)
+        && let Some(limit) = project.dir.max_filename_bytes()
+        && base_name(path).len() > limit
+    {
+        plan.issue(path, 2, format!("generated Agent filename including its extension exceeds the destination limit of {limit} bytes"));
+        return Ok(());
+    }
     let before = selection.and_then(|s| s.placements.iter().find(|p| p.path == path));
     let previous = inspect_output(plan, project, path, before.is_some());
     let action = match &previous {
@@ -1191,9 +1263,31 @@ fn plan_removals(
                 "blocked"
             }
         };
+        if action == "remove" {
+            // Rollback restores this generated file from the database, regardless
+            // of whether the author-facing source list is still available.
+            blob(&store.conn, &old.file.sha256).map_err(|e| {
+                Error::new(
+                    e.code,
+                    format!("{}: cannot verify rollback material: {e}", old.path),
+                )
+            })?;
+        }
         let mut sources = Vec::new();
         for hat in &selection.hats[&old.runtime] {
-            let assets = super::catalog::pinned_assets(store, hat, old.runtime)?;
+            let assets = match super::catalog::pinned_assets(store, hat, old.runtime) {
+                Ok(assets) => assets,
+                Err(error) => {
+                    plan.diagnostics.push(Diagnostic {
+                        path: old.path.clone(),
+                        reason: format!(
+                            "source information for {}@{} is unavailable: {error}",
+                            hat.id, hat.version
+                        ),
+                    });
+                    continue;
+                }
+            };
             if old.path == old.runtime.output() {
                 sources.extend(assets.instructions.into_iter().map(|p| source(hat, p)));
             } else if old.runtime.is_agent_path(Path::new(&old.path)) {

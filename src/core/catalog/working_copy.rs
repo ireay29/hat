@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, ffi::OsStr, fs, io, path::Path};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::{Manifest, ResolvedEntry, parse_manifest, resolve_entry, selection::Rule};
+use super::{HatVersion, Manifest, ResolvedEntry, parse_manifest, resolve_entry, selection::Rule};
 use crate::core::{
     Error, Result,
     fsops::Dir,
@@ -25,20 +25,84 @@ impl WorkingFiles {
         }
     }
 
-    fn load(store: &Store, entry: &ResolvedEntry) -> Result<Self> {
+    pub(super) fn registered(store: &Store, hat: &HatVersion) -> Result<Option<Self>> {
+        if !store.conn.table_exists(None, "working_files")? {
+            return Ok(None);
+        }
+        let digest: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT w.digest FROM working_files w JOIN hats h USING(id, version)
+             WHERE h.id=?1 AND h.version=?2 AND h.manifest=?3 AND h.instruction=?4",
+                params![
+                    hat.id,
+                    hat.version,
+                    hat.manifest_sha256,
+                    hat.instruction_sha256
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        digest
+            .map(|hash| Ok(serde_json::from_slice(&store::blob(&store.conn, &hash)?)?))
+            .transpose()
+    }
+
+    pub(super) fn get(&self, path: &str) -> Option<&SkillFile> {
+        self.0.get(path)
+    }
+
+    // Restore writes local assets as regular files at their selected names. Calculate
+    // the material digest that exact copy would have, including order and file modes.
+    pub(super) fn restored_material(
+        store: &Store,
+        entry: &ResolvedEntry,
+    ) -> Result<Option<String>> {
+        let Some(files) = Self::load(store, entry)? else {
+            return Ok(None);
+        };
         let hat = &entry.hat;
-        if store.conn.table_exists(None, "working_files")? {
-            let digest: Option<String> = store
-                .conn
-                .query_row(
-                    "SELECT digest FROM working_files WHERE id=?1 AND version=?2",
-                    params![hat.id, hat.version],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(hash) = digest {
-                return Ok(serde_json::from_slice(&store::blob(&store.conn, &hash)?)?);
-            }
+        let skills = hat
+            .skills_sha256
+            .as_deref()
+            .map(|h| skills::load(store, h))
+            .transpose()?
+            .unwrap_or_default();
+        let mut frozen = Vec::new();
+        let qualified = entry.manifest.has_shared_assets();
+        for asset in &entry.manifest.assets {
+            let missing =
+                || Error::new(5, format!("missing registered material for {}", asset.path));
+            let material_sha256 = if asset.from != "self" {
+                hat.sources
+                    .get(&asset.from)
+                    .and_then(|source| source.assets.get(&asset.path))
+                    .ok_or_else(missing)?
+                    .clone()
+            } else if asset.kind == "skills" {
+                let key = asset.key(qualified);
+                store::digest(&serde_json::to_vec(skills.get(&key).ok_or_else(missing)?)?)
+            } else {
+                let file = files.get(&asset.path).ok_or_else(missing)?;
+                super::file_material(
+                    &asset.kind,
+                    asset.path.as_bytes(),
+                    file.executable,
+                    &file.hash,
+                )?
+            };
+            frozen.push(super::FrozenAsset {
+                asset,
+                material_sha256,
+            });
+        }
+        Ok(Some(store::digest(&serde_json::to_vec(&frozen)?)))
+    }
+
+    fn load(store: &Store, entry: &ResolvedEntry) -> Result<Option<Self>> {
+        let hat = &entry.hat;
+        if let Some(files) = Self::registered(store, hat)? {
+            return Ok(Some(files));
         }
         // Older catalogs kept only the combined text of all selected instructions.
         let assets = &entry.manifest.assets;
@@ -61,9 +125,7 @@ impl WorkingFiles {
                 "agents" => &hat.agents.get(&key).ok_or_else(missing)?.sha256,
                 "mcp" => hat.mcp.get(&key).ok_or_else(missing)?,
                 _ if instructions == 1 => &hat.instruction_sha256,
-                _ => return Err(Error::invalid(format!(
-                    "this older registration of {}@{} only contains the combined instruction text", hat.id, hat.version
-                )).with_action("Run 'hat install' once with the original hat directory to save its individual files, then retry by name.")),
+                _ => return Ok(None),
             };
             files.insert(
                 asset.path.clone(),
@@ -73,7 +135,7 @@ impl WorkingFiles {
                 },
             );
         }
-        Ok(files)
+        Ok(Some(files))
     }
 }
 
@@ -89,8 +151,24 @@ pub(in crate::core) fn restore(
         id,
         &std::collections::BTreeSet::from([id.to_owned()]),
     )?;
-    let files = WorkingFiles::load(store, &entry)?;
-    let manifest = store::blob(&store.conn, &entry.hat.manifest_sha256)?;
+    let files = WorkingFiles::load(store, &entry)?.ok_or_else(|| Error::invalid(format!(
+        "this older registration of {}@{} only contains the combined instruction text", entry.hat.id, entry.hat.version
+    )).with_action("Run 'hat install' once with the original hat directory to save its individual files, then retry by name."))?;
+    let mut manifest = store::blob(&store.conn, &entry.hat.manifest_sha256)?;
+    // A hat may use its own manifest as an instruction. Release stamps a version
+    // on the catalog copy; restore the authored bytes when they are also an asset.
+    if let Some(file) = files.get("hat.yaml")
+        && file.hash != entry.hat.manifest_sha256
+    {
+        let authored = store::blob(&store.conn, &file.hash)?;
+        if super::release::definition(&authored)? != super::release::definition(&manifest)? {
+            return Err(Error::new(
+                5,
+                "saved hat.yaml asset disagrees with the registered definition",
+            ));
+        }
+        manifest = authored;
+    }
     let definition: Manifest<Rule> = parse_manifest(&manifest)?;
     let parent = path.parent().expect("working copy has a parent");
     let error = |e| Error::io(6, path.display(), e);
@@ -117,6 +195,11 @@ pub(in crate::core) fn restore(
     for group in definition.assets.iter().filter_map(Rule::local_group_dir) {
         fs::create_dir_all(stage.join(group)).map_err(error)?;
     }
+    let manifest_mode = if files.get("hat.yaml").is_some_and(|file| file.executable) {
+        0o755
+    } else {
+        0o644
+    };
     for (relative, file) in files.0 {
         let relative = Path::new(&relative);
         if !relative
@@ -147,7 +230,7 @@ pub(in crate::core) fn restore(
     }
     Dir::open(stage)
         .map_err(error)?
-        .write_new(OsStr::new("hat.yaml"), &manifest, 0o644)
+        .write_new(OsStr::new("hat.yaml"), &manifest, manifest_mode)
         .map_err(error)?;
     before_publish(stage)?;
     dir.rename_new(stage.file_name().unwrap(), &dir, path.file_name().unwrap())

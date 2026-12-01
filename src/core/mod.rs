@@ -49,6 +49,7 @@ pub(crate) mod authoring;
 mod catalog;
 pub(crate) mod error;
 pub(crate) mod fsops;
+mod markdown;
 mod sources;
 pub use sources::add as add_source;
 mod import;
@@ -56,11 +57,13 @@ pub use import::import;
 pub(crate) use import::{import_into, infer_kind};
 mod scaffold;
 mod sharing;
+mod snapshot;
 pub use sharing::export;
 mod skills;
 mod store;
 
 pub use catalog::{RegistrationChange, change_registration, check, install, list, show};
+pub(crate) use catalog::{editable_files, editor_path, release};
 pub use error::{Error, Result};
 pub use scaffold::create;
 mod mcp;
@@ -74,6 +77,7 @@ pub use explain::{asset_uses, mermaid};
 mod workflow;
 pub use records::{history, status_all};
 
+pub use plan::Diagnostic;
 pub use workflow::{
     AppStatus, LayerChange, LayerOutcome, SessionChanges, UseOutcome, change_layers, clean, doctor,
     recover, rollback, status, sync, sync_from, update, use_hat,

@@ -2,10 +2,19 @@
 mod asset_selection;
 #[path = "initial_workflow/authoring.rs"]
 mod authoring;
+#[path = "initial_workflow/catalog_resilience.rs"]
+mod catalog_resilience;
+#[cfg(target_os = "macos")]
+#[path = "initial_workflow/destination_conflicts.rs"]
+mod destination_conflicts;
 #[path = "initial_workflow/http_check.rs"]
 mod http_check;
 #[path = "initial_workflow/http_mcp.rs"]
 mod http_mcp;
+#[path = "initial_workflow/robustness.rs"]
+mod robustness;
+#[path = "initial_workflow/runtime_validation.rs"]
+mod runtime_validation;
 mod support;
 
 use std::{fs, io, path::Path};
@@ -2094,7 +2103,23 @@ mod interruption {
             }
             let before = p.snapshot().unwrap();
             Paused::start(&p, &["clean", "--project", "hp-site"], checkpoint, false).kill();
-            let list = run(&p, &["status", "--all"], 7);
+            let json = p
+                .command()
+                .args(["status", "--all", "--json"])
+                .output()
+                .unwrap();
+            let text = p.command().args(["status", "--all"]).output().unwrap();
+            assert_eq!(text.status.code(), Some(7));
+            let diagnostics = String::from_utf8(json.stderr.clone()).unwrap();
+            let list = check_output(json, 7);
+            let expected = list["projects"][0]["diagnostic"].as_str().unwrap();
+            assert!(diagnostics.lines().any(|line| line == expected));
+            assert!(
+                String::from_utf8(text.stderr)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == expected)
+            );
             assert_eq!(
                 list["projects"][0]["hats"]["codex"][0]["id"],
                 "studio/marketing"
@@ -2553,31 +2578,180 @@ mod interruption {
     }
 
     #[test]
-    fn recover_resumes_rollback_with_a_legacy_selection_in_the_journal() {
-        let project = TestProject::new().unwrap();
-        install(&project);
-        apply(&project);
-        let applied = project.snapshot().unwrap();
-        Paused::start(&project, ROLLBACK, "before-commit", false).kill();
-        let db = Connection::open(project.data_dir.join("hat.sqlite3")).unwrap();
-        db.execute(
+    fn recover_reclaims_a_complete_staged_entry_written_before_its_identity_was_saved() {
+        for path in [".claude/rules", CODEX] {
+            let p = TestProject::new().unwrap();
+            install(&p);
+            Paused::start(&p, USE, &format!("after-stage-write:{path}"), false).kill();
+            assert_eq!(status(&p, 7)["pending"]["operation"], "use");
+            assert_eq!(recover(&p, 0)["operation"], "use");
+            assert_eq!(p.snapshot().unwrap(), p.initial);
+            assert_eq!(count(&p, "history"), 0);
+        }
+
+        let p = TestProject::new().unwrap();
+        install(&p);
+        apply(&p);
+        let before = p.snapshot().unwrap();
+        let selection = status(&p, 0)["selection"].clone();
+        install_updated_marketing(&p);
+        Paused::start(
+            &p,
+            &["update", "--to", "2.0.0", "--project", "hp-site"],
+            "after-stage-write:AGENTS.override.md",
+            false,
+        )
+        .kill();
+        assert_eq!(status(&p, 7)["pending"]["operation"], "update");
+        assert_eq!(recover(&p, 0)["operation"], "update");
+        assert_eq!(status(&p, 0)["selection"], selection);
+        assert_eq!(p.snapshot().unwrap(), before);
+        assert_eq!(count(&p, "history"), 1);
+    }
+
+    #[test]
+    fn recover_keeps_a_staged_mcp_file_if_its_permissions_or_contents_changed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let p = TestProject::new().unwrap();
+        run(&p, &["install", DOCS], 0);
+        mcp_configs(&p);
+        edit_mcp_configs(&p, "old", "unowned-private-token");
+        let config = p.project_dir.join(TOML_CONFIG);
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = p.snapshot().unwrap();
+        Paused::start(
+            &p,
+            &["use", "docs", "--project", "hp-site", "--runtime", "codex"],
+            "after-stage-write:.codex/config.toml",
+            false,
+        )
+        .kill();
+        let pending = status(&p, 7);
+        let stage = Path::new(pending["pending"]["backup"].as_str().unwrap()).join("entry-0");
+        let staged = fs::read(&stage).unwrap();
+        let db = Connection::open(p.data_dir.join("hat.sqlite3")).unwrap();
+        for query in [
+            "SELECT count(*) FROM blobs WHERE instr(bytes, 'unowned-private-token') > 0",
+            "SELECT count(*) FROM operations WHERE instr(journal, 'unowned-private-token') > 0",
+        ] {
+            assert_eq!(
+                db.query_row(query, [], |row| row.get::<_, i64>(0)).unwrap(),
+                0
+            );
+        }
+        drop(db);
+
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).unwrap();
+        let diagnostic = recover(&p, 7);
+        assert!(!diagnostic.to_string().contains("unowned-private-token"));
+        assert_eq!(fs::read(&stage).unwrap(), staged);
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::write(&stage, b"keep this edit").unwrap();
+        recover(&p, 7);
+        assert_eq!(fs::read(&stage).unwrap(), b"keep this edit");
+
+        fs::write(&stage, staged).unwrap();
+        recover(&p, 0);
+        assert_eq!(p.snapshot().unwrap(), before);
+        assert_eq!(
+            fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[test]
+    fn recover_does_not_treat_a_moved_preexisting_parent_as_already_removed() {
+        for existing in [".claude", ".claude/rules"] {
+            let p = TestProject::new().unwrap();
+            install(&p);
+            fs::create_dir_all(p.project_dir.join(existing)).unwrap();
+            let original_parent = p.project_dir.join(".claude");
+            fs::write(original_parent.join("local.md"), "keep local rules").unwrap();
+            let before = p.snapshot().unwrap();
+            Paused::start(&p, USE, "before-commit", false).kill();
+            let moved = p.project_dir.join("moved-claude");
+            fs::rename(&original_parent, &moved).unwrap();
+            let diagnostic = recover(&p, 7);
+            assert!(
+                diagnostic["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("pre-existing parent")
+            );
+            assert!(moved.join("rules/hat.md").is_file());
+            assert_eq!(
+                fs::read_to_string(moved.join("local.md")).unwrap(),
+                "keep local rules"
+            );
+            assert_eq!(status(&p, 7)["pending"]["operation"], "use");
+
+            fs::rename(&moved, &original_parent).unwrap();
+            recover(&p, 0);
+            assert_eq!(p.snapshot().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn recover_distinguishes_a_moved_hat_directory_from_completed_cleanup() {
+        let p = TestProject::new().unwrap();
+        install(&p);
+        Paused::start(&p, USE, "before-commit", false).kill();
+        let created = p.project_dir.join(".claude");
+        let moved = p.project_dir.join("moved-claude");
+        fs::rename(&created, &moved).unwrap();
+        let diagnostic = recover(&p, 7);
+        assert!(
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("created parent")
+        );
+        assert!(moved.join("rules/hat.md").is_file());
+        fs::rename(moved, &created).unwrap();
+
+        Paused::start(
+            &p,
+            &["recover", "--project", "hp-site"],
+            "after-recover-create:.claude",
+            false,
+        )
+        .kill();
+        assert!(!created.exists());
+        assert_eq!(status(&p, 7)["pending"]["operation"], "use");
+        recover(&p, 0);
+        assert_eq!(p.snapshot().unwrap(), p.initial);
+    }
+
+    #[test]
+    fn recover_resumes_use_and_rollback_with_a_legacy_selection_in_the_journal() {
+        for command in [SWITCH, ROLLBACK] {
+            let project = TestProject::new().unwrap();
+            install(&project);
+            install_design(&project, true);
+            apply(&project);
+            let applied = project.snapshot().unwrap();
+            Paused::start(&project, command, "before-commit", false).kill();
+            let db = Connection::open(project.data_dir.join("hat.sqlite3")).unwrap();
+            db.execute(
             "UPDATE operations SET journal = json_remove(journal, '$.render_version', '$.previous.render_version', '$.previous.hats')",
             [],
         )
         .unwrap();
-        db.execute(
+            db.execute(
             "UPDATE projects SET selection = json_remove(selection, '$.render_version', '$.hats')",
             [],
         )
         .unwrap();
-        assert_eq!(status(&project, 7)["pending"]["operation"], "rollback");
-        recover(&project, 0);
-        assert_eq!(project.snapshot().unwrap(), applied);
-        assert_eq!(
-            status(&project, 0)["apps"][1]["hats"][0]["id"],
-            "studio/marketing"
-        );
-        assert_eq!(count(&project, "history"), 1);
+            assert_eq!(status(&project, 7)["pending"]["operation"], command[0]);
+            recover(&project, 0);
+            assert_eq!(project.snapshot().unwrap(), applied);
+            assert_eq!(
+                status(&project, 0)["apps"][1]["hats"][0]["id"],
+                "studio/marketing"
+            );
+            assert_eq!(count(&project, "history"), 1);
+        }
     }
 
     #[test]
@@ -3098,20 +3272,24 @@ fn switching_a_mixed_hat_replaces_its_skill_and_rollback_restores_the_old_tree()
     fs::write(&manifest, &first).unwrap();
     let skill = p.hat_dir.join("skills/proofread");
     fs::create_dir_all(&skill).unwrap();
-    fs::write(skill.join("SKILL.md"), "First revision").unwrap();
+    let header = "---\nname: proofread\ndescription: Proofread release notes.\n---\n";
+    fs::write(skill.join("SKILL.md"), format!("{header}First revision")).unwrap();
     fs::write(skill.join("old.txt"), "original attachment").unwrap();
     install(&p);
     apply(&p);
     let before = p.snapshot().unwrap();
     fs::write(&manifest, first.replace("1.2.0", "1.3.0")).unwrap();
-    fs::write(skill.join("SKILL.md"), "Second revision").unwrap();
+    fs::write(skill.join("SKILL.md"), format!("{header}Second revision")).unwrap();
     fs::remove_file(skill.join("old.txt")).unwrap();
     fs::write(skill.join("new.txt"), "new attachment").unwrap();
     install(&p);
     layer(&p, &["use", "marketing"], 0);
     for entry in [CLAUDE_SKILL, CODEX_SKILL] {
         let entry = p.project_dir.join(entry);
-        assert_eq!(fs::read_to_string(&entry).unwrap(), "Second revision");
+        assert_eq!(
+            fs::read_to_string(&entry).unwrap(),
+            format!("{header}Second revision")
+        );
         assert!(!entry.with_file_name("old.txt").exists());
         assert!(entry.with_file_name("new.txt").is_file());
     }
@@ -3144,7 +3322,7 @@ fn agent_snapshot_renders_each_format_and_survives_off_and_rollback() {
         .unwrap()
         .split_once("\n---\n")
         .unwrap();
-    let claude: Value = serde_yaml_ng::from_str(header).unwrap();
+    let claude: Value = yaml_serde::from_str(header).unwrap();
     let codex: toml::Table =
         toml::from_str(&fs::read_to_string(p.project_dir.join(CODEX_AGENT)).unwrap()).unwrap();
     assert_eq!(claude["name"], "reviewer");
@@ -4139,9 +4317,8 @@ fn unregister_preserves_source_files_placements_and_restorable_material() {
         assert_eq!(fs::read(source.join("hat.yaml")).unwrap(), manifest);
         assert_eq!(run(&p, &["list"], 0)["hats"], serde_json::json!([]));
         run(&p, &["show", &requested], 2);
-        for verb in ["use", "fusion"] {
-            layer(&p, &[verb, &requested], 2);
-        }
+        layer(&p, &["use", &requested], 2);
+        assert_eq!(layer(&p, &["fusion", &requested], 0)["changed"], false);
         fs::remove_dir_all(source).unwrap();
         layer(&p, &["off", name], 0);
         assert_eq!(p.snapshot().unwrap(), p.initial);
@@ -4924,7 +5101,7 @@ fn import_preserves_flow_and_block_layout_comments_and_line_endings() {
         if original.contains("\r\n") {
             assert!(!edited.replace("\r\n", "").contains('\n'));
         }
-        let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&edited).unwrap();
+        let doc: yaml_serde::Value = yaml_serde::from_str(&edited).unwrap();
         assert_eq!(
             doc["assets"][1]["path"].as_str(),
             Some("instructions/design.md")

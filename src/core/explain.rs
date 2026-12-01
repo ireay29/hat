@@ -16,6 +16,7 @@ pub struct AssetUse {
     pub hat: String,
     pub asset: String,
     pub source_path: String,
+    pub selection_reason: String,
     pub recorded_outputs: Vec<String>,
 }
 
@@ -51,6 +52,7 @@ fn hat_uses(
     runtime: Runtime,
 ) -> Result<Vec<AssetUse>> {
     let assets = catalog::pinned_assets(store, hat, runtime)?;
+    let rules = catalog::pinned_rules(store, hat)?;
     let mut uses = Vec::new();
     let mut add = |kind: &str, key: &str, outputs: Vec<String>| {
         let qualified = hat.asset_label(key);
@@ -65,13 +67,25 @@ fn hat_uses(
                 .and_then(|n| n.to_str())
                 .unwrap_or(path)
         };
+        let reasons: std::collections::BTreeSet<_> = rules
+            .iter()
+            .filter_map(|rule| rule.reason(source, kind, path))
+            .collect();
+        if reasons.is_empty() {
+            return Err(Error::new(
+                5,
+                format!("no selection rule for {qualified} in the pinned hat.yaml"),
+            ));
+        }
         uses.push(AssetUse {
             runtime,
             hat: format!("{}@{}", hat.id, hat.version),
             asset: format!("{source}/{kind}/{name}"),
             source_path: qualified,
+            selection_reason: reasons.into_iter().collect::<Vec<_>>().join(" and "),
             recorded_outputs: outputs,
         });
+        Ok(())
     };
     let recorded = |output: &str| {
         selected
@@ -85,7 +99,7 @@ fn hat_uses(
             "instructions",
             &key,
             recorded(out).then(|| out.to_owned()).into_iter().collect(),
-        );
+        )?;
     }
     if let Some(hash) = &hat.skills_sha256 {
         let index = skills::load(store, hash)?;
@@ -99,13 +113,13 @@ fn hat_uses(
                 .map(|f| format!("{root}/{f}"))
                 .filter(|p| recorded(p))
                 .collect();
-            add("skills", &key, outputs);
+            add("skills", &key, outputs)?;
         }
     }
     for key in assets.agents {
         let out = hat.agents[&key].output(runtime);
         let outputs = recorded(&out).then_some(out).into_iter().collect();
-        add("agents", &key, outputs);
+        add("agents", &key, outputs)?;
     }
     for key in assets.mcp {
         let definition = mcp::Definition::parse(&key, &store::blob(&store.conn, &hat.mcp[&key])?)?;
@@ -119,7 +133,7 @@ fn hat_uses(
             .map(|_| format!("{out} [{}]", definition.name()))
             .into_iter()
             .collect();
-        add("mcp", &key, outputs);
+        add("mcp", &key, outputs)?;
     }
     Ok(uses)
 }

@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "selection": {
+    "claude-code": [
+      {
+        "id": "sample/archived",
+        "version": "1.0.0"
+      }
+    ],
+    "codex": [
+      {
+        "id": "sample/archived",
+        "version": "1.0.0"
+      }
+    ]
+  },
+  "lock": {
+    "render_version": 1,
+    "hats": [
+      {
+        "source": "local",
+        "snapshot": {
+          "id": "sample/archived",
+          "version": "1.0.0",
+          "manifest_sha256": "f1118e9ffb0f07e8880c6a5cc8e5f7bb08c764fca7315b8b9f98f89f701ec0b5",
+          "instruction_sha256": "6bd461dd145b745d9c73c4d2cae1432b5be794c96381d1a95f7985182054975f",
+          "material_sha256": "0639d950809bb13d1774d7b065ed44368e2d5d69ce968cedd9684976c024cebb",
+          "sources": {
+            "desk": {
+              "name": "desk",
+              "assets": {
+                "instructions/notes.md": "6c4d7d390c0f19f87da457d19ca4f7017ed6db8900c426f8e7de15c38c911155",
+                "skills/sample": "4f22f6f44d0965eeb37682442c7fd88174f7707331605547a948582703d1cf3b"
+              }
+            }
+          },
+          "skills_sha256": "811be921bcb70efd3de297dde0cd7632869d886510f8f00f9eb7cc40b9ba8f81",
+          "agents": {
+            "self/agents/reviewer.yaml": {
+              "name": "reviewer",
+              "sha256": "2e67e9b359e92d2edd1c173374a0dc506c51ca4142ca89987db33b599cf7fa86"
+            }
+          },
+          "mcp": {
+            "self/mcp/example.yaml": "e9667b5d12f4ad2942f72554faabf1a1874c22d70989e68db8b107c43c624f26"
+          }
+        }
+      }
+    ]
+  },
+  "environment_variables": []
+}

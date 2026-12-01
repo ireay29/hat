@@ -9,24 +9,29 @@ Hat is a CLI for switching between setups for Claude Code and Codex. A *hat* bun
 ### Quick install on an Apple Silicon Mac
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ireay29/hat/main/install.sh | sh
+(
+  hat_tmp=$(mktemp -d) || exit
+  trap 'rm -rf "$hat_tmp"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/ireay29/hat/main/install.sh -o "$hat_tmp/install.sh" &&
+    sh "$hat_tmp/install.sh"
+)
 ```
 
-The [installer](install.sh) downloads Hat v0.1.1, verifies its SHA-256 checksum, and installs `hat` in `~/.local/bin`. If you already have an earlier version there, use the [manual installation steps](#download-the-prebuilt-binary) to replace it. Follow any PATH instructions the installer prints, then [try on your first hat](#quick-start).
+The [installer](install.sh) downloads the Hat v1.0.0 ZIP, verifies its SHA-256 checksum, and installs `hat` in `~/.local/bin`. If you already have an earlier version there, use the [upgrade steps](#upgrade-the-prebuilt-binary). Follow any PATH instructions the installer prints, then [try on your first hat](#quick-start).
 
-You can also install the release manually or build it from source on your Mac.
+You can also build Hat from source on your Mac.
 
-### Download the prebuilt binary
+### Upgrade the prebuilt binary
 
-This option uses the command-line tools included with macOS. Run the following commands to download the ZIP from [GitHub Releases](https://github.com/ireay29/hat/releases/tag/v0.1.1) and install the executable.
+Use `--upgrade` to replace a binary from an earlier official Hat ZIP. The installer checks the existing executable against known release checksums and verifies the downloaded [release ZIP](https://github.com/ireay29/hat/releases/tag/v1.0.0). If you built Hat yourself or another program uses the same name, move that file aside first.
 
 ```sh
-hat_tmp="$(mktemp -d)"
-curl -fL https://github.com/ireay29/hat/releases/download/v0.1.1/hat-0.1.1-macos-arm64.zip \
-  -o "$hat_tmp/hat.zip"
-unzip -q "$hat_tmp/hat.zip" hat -d "$hat_tmp"
-mkdir -p "$HOME/.local/bin"
-install -m 755 "$hat_tmp/hat" "$HOME/.local/bin/hat"
+(
+  hat_tmp=$(mktemp -d) || exit
+  trap 'rm -rf "$hat_tmp"' EXIT
+  curl -fsSL https://raw.githubusercontent.com/ireay29/hat/main/install.sh -o "$hat_tmp/install.sh" &&
+    sh "$hat_tmp/install.sh" --upgrade
+)
 ```
 
 ### Build from source
@@ -34,7 +39,7 @@ install -m 755 "$hat_tmp/hat" "$HOME/.local/bin/hat"
 You'll need Git, a current stable Rust toolchain with Cargo, and the Xcode Command Line Tools on your Mac. From the directory where you want to keep the source, clone the release tag and build the executable.
 
 ```sh
-git clone --branch v0.1.1 --depth 1 https://github.com/ireay29/hat.git
+git clone --branch v1.0.0 --depth 1 https://github.com/ireay29/hat.git
 cd hat
 cargo build --release --locked
 mkdir -p "$HOME/.local/bin"
@@ -50,7 +55,7 @@ export PATH="$HOME/.local/bin:$PATH"
 hat --version
 ```
 
-You should see `hat 0.1.1`. If `~/.local/bin` isn't already on your PATH in new terminals, add the `export PATH` line above to your shell configuration (`~/.zshrc` for zsh).
+You should see `hat 1.0.0`. If `~/.local/bin` isn't already on your PATH in new terminals, add the `export PATH` line above to your shell configuration (`~/.zshrc` for zsh).
 
 ## Quick start
 
@@ -127,6 +132,34 @@ Hat adds the Markdown text to the hat's instructions. To add a Skill, pass the f
 
 For an installed hat, skip `create`. When you first import by name, Hat uses your working copy under `~/.hat/my-hats/`. If it needs to create one, it copies the latest eligible installed version there. The command prints the directory it edited. The project you registered the hat from keeps its original files.
 
-Before installing your changes, set a new `version` in the working copy's `hat.yaml`. Projects already using the previous version keep it until you select the new version. If an older registration contains several instructions saved as one text, run `hat install /path/to/original-hat` once to save the individual files.
+After editing an installed hat, run `hat release design` to register the next version. Projects already using the previous version keep it until you select the new version. If an older registration contains several instructions saved as one text, run `hat install /path/to/original-hat` once to save the individual files.
 
 If two hats share a short name, use the full ID, such as `studio/design`. To edit a particular folder directly, use an explicit path such as `--into ./design`.
+
+## Edit and release a local hat
+
+Use `hat edit` to open your draft in an editor, then run `hat release` when it is ready to use.
+
+```sh
+hat create design
+hat import /path/to/company-site/DESIGN.md --into design
+hat edit design
+hat release design
+hat use design@0.1.0 --project /path/to/website
+```
+
+`edit` opens a file in your personal working copy under `~/.hat/my-hats/`. If the hat was installed from another project, Hat first restores a private copy. With several instruction or Skill files, choose one by number or press Enter to cancel. Hat uses `VISUAL`, then `EDITOR`, then `vi`. For example, set `VISUAL='code --wait'` to edit in VS Code.
+
+Save drafts as often as you like. When you run `release`, Hat registers a local snapshot marked `ready`. The first release uses the version in `hat.yaml`. If the latest registered version has different content, Hat increments its patch number. Use `hat release design --to 2.0.0` to choose the number yourself. Running `release` with unchanged content reports the existing version and its lifecycle. For example, an unchanged version previously registered with `hat install` as `draft` still shows `draft`. After an edit, `release` registers the changed content as `ready`. Hat records the new version and lifecycle on the snapshot and preserves the comments and values in your working copy.
+
+After editing and releasing a second time, run `hat use design@0.1.1 --project /path/to/website` to switch that project. Each other project keeps its own pinned version.
+
+To reproduce a released hat on another machine, use the same Hat build on both machines. Copy the sender’s working folder into `~/.hat/my-hats/design`, preserving its files, permissions and internal links, and register the same shared sources. For a project that exported `design@0.1.1`, run:
+
+```sh
+hat release design --to 0.1.1 --exact
+hat sync --from /path/to/share.json --dry-run
+hat sync --from /path/to/share.json
+```
+
+`--exact` registers the requested number even when another version has identical content. If that number already exists with different material, Hat stops and preserves it. The preview lists the files that applying the shared configuration will add, change, or remove.
