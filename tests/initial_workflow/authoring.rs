@@ -316,16 +316,19 @@ fn restoring_an_internal_link_only_releases_a_new_version_after_an_edit() {
         let selected = source.join("instructions/design.md");
         fs::rename(&selected, source.join("original.md")).unwrap();
         std::os::unix::fs::symlink("../original.md", &selected).unwrap();
-        if grouped {
-            let path = source.join("hat.yaml");
-            fs::write(
-                &path,
-                fs::read_to_string(&path)
-                    .unwrap()
-                    .replace("path: instructions/design.md", "all: true"),
-            )
-            .unwrap();
-        }
+        let manifest = source.join("hat.yaml");
+        let selector = if grouped {
+            "all: true"
+        } else {
+            "path: instructions//design.md"
+        };
+        fs::write(
+            &manifest,
+            fs::read_to_string(&manifest)
+                .unwrap()
+                .replace("path: instructions/design.md", selector),
+        )
+        .unwrap();
         run(&["install", "./my-hats/design"], 0);
         fs::remove_dir_all(&source).unwrap();
         let release = run(&["release", "design"], 0);

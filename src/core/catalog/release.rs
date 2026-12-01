@@ -5,7 +5,9 @@ use semver::Version;
 use serde::Serialize;
 use yaml_serde::{Mapping, Value};
 
-use super::{PreparedHat, ResolvedEntry, WorkingFiles, install_prepared, prepare, resolve_entry};
+use super::{
+    Asset, PreparedHat, ResolvedEntry, WorkingFiles, install_prepared, prepare, resolve_entry,
+};
 use crate::core::{
     Error, Result,
     store::{self, Store},
@@ -61,10 +63,18 @@ fn same_content(
             .asset_list_sha256
             .clone_from(&registered.asset_list_sha256);
         if comparison != *registered
-            || draft.hat.material_digest()
-                != WorkingFiles::restored_material(store, entry)?.as_deref()
+            || draft.local_links
+            || WorkingFiles::load(store, entry)?.as_ref() != Some(&draft.working_files)
         {
             return Ok(false);
+        }
+        // A restored copy contains regular files at the selected names. Explicit
+        // selection order is in the definition; groups also freeze the expanded list.
+        if let Some(hash) = &draft.hat.asset_list_sha256 {
+            let assets: Vec<Asset> = serde_json::from_slice(&draft.blobs[hash])?;
+            if assets != entry.manifest.assets {
+                return Ok(false);
+            }
         }
     }
     verify_existing_blobs(store, entry, draft)?;

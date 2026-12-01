@@ -12,7 +12,7 @@ is_published_binary() {
     case "${checksum%% *}" in
         975d11d5e957a73884dbc19eb33f802ee7b9210ef13263d048dd6b41d4dfb6d2) return 0 ;; # 0.1.0
         cb955bcfc62f14b7c1b7cb3cfc32e6391be50baf00474a013672285aadf055a5) return 0 ;; # 0.1.1
-        b1d77ec0df88f1716dabcc5a89d5bc0cffbe99fbf99b8ace43db17273f9875b6) return 0 ;; # 1.0.0
+        091132e0e1cd7f38bf86dd2d0673a96c76e84352c6c6dae162296deb2dec6210) return 0 ;; # 1.0.0
         *) return 1 ;;
     esac
 }
@@ -25,7 +25,7 @@ main() {
         *) fail 'Usage: sh install.sh [--upgrade]' ;;
     esac
     version=1.0.0
-    zip_sha256=f8c042bc0793906c4f91cc9e1dae210b706e3779ad2a15d977e000ca4cf7f2d5
+    zip_sha256=8ab6e1c7610f31f3d3a15736783970655dc988707bfb6fb448a942d4a84e7190
     url="https://github.com/ireay29/hat/releases/download/v$version/hat-$version-macos-arm64.zip"
 
     case "$(uname -sm)" in

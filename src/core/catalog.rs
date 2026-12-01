@@ -92,7 +92,7 @@ struct Manifest<A = Asset> {
     sources: yaml_serde::Value,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct Asset {
     from: String,
     kind: String,
@@ -106,12 +106,6 @@ struct FrozenAsset<'a> {
     #[serde(flatten)]
     asset: &'a Asset,
     material_sha256: String,
-}
-
-fn file_material(kind: &str, relative: &[u8], executable: bool, hash: &str) -> Result<String> {
-    Ok(store::digest(&serde_json::to_vec(&(
-        kind, relative, executable, hash,
-    ))?))
 }
 
 impl Manifest {
@@ -242,6 +236,7 @@ struct PreparedHat {
     index_bytes: Vec<u8>,
     blobs: BTreeMap<String, Vec<u8>>,
     working_files: WorkingFiles,
+    local_links: bool,
     instruction_files: BTreeMap<String, Vec<u8>>,
     scoped_instructions: Vec<String>,
 }
@@ -262,11 +257,7 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
             .entry(child)
             .map_err(|e| Error::io(4, path.display(), e))?
         {
-            Some(Entry::File(file)) => Ok((
-                file.bytes,
-                child.as_os_str().as_encoded_bytes().to_vec(),
-                file.stamp.executable,
-            )),
+            Some(Entry::File(file)) => Ok((file.bytes, child.to_path_buf(), file.stamp.executable)),
             _ => Err(Error::io(
                 4,
                 path.display(),
@@ -315,6 +306,7 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
         let qualified = assets.iter().any(|a| a.from != "self");
         let mut frozen = Vec::new();
         let mut working_files = WorkingFiles::default();
+        let mut local_links = false;
         let mut instruction_files = BTreeMap::new();
         let mut scoped_instructions = Vec::new();
         for asset in &assets {
@@ -350,6 +342,7 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
                 read(asset_root, asset_dir, Path::new(&asset.path))?;
             let hash = store::digest(&bytes);
             if asset.from == "self" {
+                local_links |= resolved_path != Path::new(&asset.path);
                 working_files.insert(
                     asset.path.clone(),
                     super::skills::SkillFile {
@@ -361,12 +354,13 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
                     instruction_files.insert(hash.clone(), bytes.clone());
                 }
             }
-            record(file_material(
+            let metadata = (
                 &asset.kind,
-                &resolved_path,
+                resolved_path.as_os_str().as_encoded_bytes(),
                 executable,
                 &hash,
-            )?);
+            );
+            record(store::digest(&serde_json::to_vec(&metadata)?));
             match asset.kind.as_str() {
                 "mcp" => {
                     mcp::Definition::parse(&asset.path, &bytes)?;
@@ -418,6 +412,7 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
             sources,
             material_digest,
             working_files,
+            local_links,
             instruction_files,
             scoped_instructions,
         ))
@@ -437,6 +432,7 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
         sources,
         material_digest,
         working_files,
+        local_links,
         instruction_files,
         scoped_instructions,
     ) = snapshot;
@@ -460,6 +456,7 @@ fn prepare(source: &Path) -> Result<PreparedHat> {
         index_bytes,
         blobs,
         working_files,
+        local_links,
         instruction_files,
         scoped_instructions,
     })
@@ -505,6 +502,7 @@ fn install_prepared(source: &Path, prepared: PreparedHat, tx: &Connection) -> Re
         index_bytes,
         blobs,
         working_files,
+        local_links: _,
         instruction_files,
         scoped_instructions,
     } = prepared;

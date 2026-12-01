@@ -52,54 +52,7 @@ impl WorkingFiles {
         self.0.get(path)
     }
 
-    // Restore writes local assets as regular files at their selected names. Calculate
-    // the material digest that exact copy would have, including order and file modes.
-    pub(super) fn restored_material(
-        store: &Store,
-        entry: &ResolvedEntry,
-    ) -> Result<Option<String>> {
-        let Some(files) = Self::load(store, entry)? else {
-            return Ok(None);
-        };
-        let hat = &entry.hat;
-        let skills = hat
-            .skills_sha256
-            .as_deref()
-            .map(|h| skills::load(store, h))
-            .transpose()?
-            .unwrap_or_default();
-        let mut frozen = Vec::new();
-        let qualified = entry.manifest.has_shared_assets();
-        for asset in &entry.manifest.assets {
-            let missing =
-                || Error::new(5, format!("missing registered material for {}", asset.path));
-            let material_sha256 = if asset.from != "self" {
-                hat.sources
-                    .get(&asset.from)
-                    .and_then(|source| source.assets.get(&asset.path))
-                    .ok_or_else(missing)?
-                    .clone()
-            } else if asset.kind == "skills" {
-                let key = asset.key(qualified);
-                store::digest(&serde_json::to_vec(skills.get(&key).ok_or_else(missing)?)?)
-            } else {
-                let file = files.get(&asset.path).ok_or_else(missing)?;
-                super::file_material(
-                    &asset.kind,
-                    asset.path.as_bytes(),
-                    file.executable,
-                    &file.hash,
-                )?
-            };
-            frozen.push(super::FrozenAsset {
-                asset,
-                material_sha256,
-            });
-        }
-        Ok(Some(store::digest(&serde_json::to_vec(&frozen)?)))
-    }
-
-    fn load(store: &Store, entry: &ResolvedEntry) -> Result<Option<Self>> {
+    pub(super) fn load(store: &Store, entry: &ResolvedEntry) -> Result<Option<Self>> {
         let hat = &entry.hat;
         if let Some(files) = Self::registered(store, hat)? {
             return Ok(Some(files));
