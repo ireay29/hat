@@ -1,4 +1,5 @@
 mod edit;
+mod wizard;
 
 use std::{
     cell::RefCell,
@@ -39,8 +40,10 @@ Hat CLI for Claude Code and Codex project instructions, Skills, Agents and MCP s
 
 Usage: hat <COMMAND> [OPTIONS]
 
+Run hat without arguments in a terminal to choose what to do.
+
 Commands:
-  create <NAME>          Create a hat template (use --kind closet for shared parts)
+  create [NAME]          Create a hat template (omit NAME to enter it interactively)
   edit <NAME>            Open an instruction or Skill file in your editor
   release <NAME> [--to VERSION [--exact]]  Register a ready version. Use --exact to reproduce a shared release
   check <PATH>           Check a local hat definition and its assets
@@ -184,6 +187,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 
 fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8> {
     let [first, rest @ ..] = args else {
+        if wizard::interactive() {
+            return wizard::run();
+        }
         output!("{HELP}");
         return Ok(0);
     };
@@ -432,6 +438,9 @@ fn run_inner(args: &[OsString], as_json: bool, report: &mut Report) -> Result<u8
             0
         }
         Command::Create => {
+            if rest.is_empty() && wizard::interactive() {
+                return wizard::run_create();
+            }
             let name = options
                 .positional
                 .as_deref()

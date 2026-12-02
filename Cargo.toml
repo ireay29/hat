@@ -1,6 +1,6 @@
 [package]
 name = "hat"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "MIT"
 
@@ -27,6 +27,8 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 http-body-util = "0.1"
 sse-stream = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+unicode-segmentation = "1"
+unicode-width = "0.2"
 
 [features]
 verification-faults = []

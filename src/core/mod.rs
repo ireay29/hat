@@ -54,7 +54,7 @@ mod sources;
 pub use sources::add as add_source;
 mod import;
 pub use import::import;
-pub(crate) use import::{import_into, infer_kind};
+pub(crate) use import::{import_for_hat, import_into, infer_kind, validate_import_source};
 mod scaffold;
 mod sharing;
 mod snapshot;
@@ -62,10 +62,13 @@ pub use sharing::export;
 mod skills;
 mod store;
 
+pub(crate) use catalog::{
+    AvailableHat, editable_files, editor_path, has_registered_hats, release, use_choices,
+};
 pub use catalog::{RegistrationChange, change_registration, check, install, list, show};
-pub(crate) use catalog::{editable_files, editor_path, release};
 pub use error::{Error, Result};
 pub use scaffold::create;
+pub(crate) use scaffold::hat_id;
 mod mcp;
 pub use mcp::diagnostics::{mcp_check, mcp_list};
 mod explain;
@@ -82,5 +85,6 @@ pub use workflow::{
     AppStatus, LayerChange, LayerOutcome, SessionChanges, UseOutcome, change_layers, clean, doctor,
     recover, rollback, status, sync, sync_from, update, use_hat,
 };
+pub(crate) use workflow::{PlacementError, apply_reviewed_use};
 
 pub(crate) use plan::{Plan, Stacks};

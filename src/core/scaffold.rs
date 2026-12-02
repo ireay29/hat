@@ -5,12 +5,22 @@ use std::{
 };
 
 use super::{
-    Error, Result, catalog,
+    Error, Result, authoring, catalog,
     fsops::{Dir, Node},
     store,
 };
 
 const CLOSET_PARTS: [&str; 4] = ["instructions", "skills", "agents", "mcp"];
+
+pub(crate) fn hat_id(name: &str) -> Result<String> {
+    let id = if name.contains('/') {
+        name.to_owned()
+    } else {
+        format!("local/{name}")
+    };
+    catalog::validate_id(&id)?;
+    Ok(id)
+}
 
 pub fn create(name: Option<&str>, kind: &str, destination: Option<&Path>) -> Result<PathBuf> {
     let id = match (kind, name) {
@@ -20,15 +30,7 @@ pub fn create(name: Option<&str>, kind: &str, destination: Option<&Path>) -> Res
                 "create --kind closet takes no hat name; use --dir to choose a directory",
             ));
         }
-        ("hat", Some(name)) => {
-            let id = if name.contains('/') {
-                name.to_owned()
-            } else {
-                format!("local/{name}")
-            };
-            catalog::validate_id(&id)?;
-            Some(id)
-        }
+        ("hat", Some(name)) => Some(hat_id(name)?),
         ("hat", None) => return Err(Error::invalid("create requires a hat name")),
         _ => return Err(Error::invalid("--kind must be hat or closet")),
     };
@@ -104,6 +106,11 @@ pub fn create(name: Option<&str>, kind: &str, destination: Option<&Path>) -> Res
     }
     if entry.is_some() {
         return Err(conflict());
+    }
+    if destination.is_none()
+        && let Some(id) = &id
+    {
+        authoring::check_new_draft_id(&parent, id)?;
     }
     // Publish a complete directory in one exclusive rename, including when two
     // creators race for the same name. A failed write only affects the staging directory.

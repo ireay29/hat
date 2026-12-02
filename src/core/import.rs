@@ -95,11 +95,38 @@ pub(crate) fn import_into(
     kind: &str,
     resolve_name: bool,
 ) -> Result<(String, PathBuf)> {
-    let (folder, skill) = match kind {
-        "skill" => ("skills", true),
-        "instruction" | "instructions" => ("instructions", false),
-        _ => return Err(Error::invalid("--kind must be skill or instruction")),
-    };
+    import_with_target(input, kind, || {
+        if resolve_name {
+            super::authoring::Target::resolve(into)
+        } else {
+            Ok(super::authoring::Target::directory(into))
+        }
+    })
+}
+
+pub(crate) fn import_for_hat(
+    input: &Path,
+    id: &str,
+    kind: &str,
+    directory: Option<&Path>,
+) -> Result<(String, PathBuf)> {
+    use super::authoring::Target;
+    import_with_target(input, kind, || match directory {
+        Some(path) => Ok(Target::Directory {
+            path: path.to_owned(),
+            id: Some(id.to_owned()),
+        }),
+        None => Target::named(id),
+    })
+}
+
+pub(crate) fn validate_import_source(input: &Path) -> Result<&'static str> {
+    let kind = infer_kind(input)?;
+    read_source(input, kind == "skill")?;
+    Ok(kind)
+}
+
+fn read_source(input: &Path, skill: bool) -> Result<(PathBuf, &str, Material)> {
     let name = input
         .file_name()
         .and_then(OsStr::to_str)
@@ -109,15 +136,23 @@ pub(crate) fn import_into(
         fs::canonicalize(source.parent().unwrap()).map_err(|e| Error::io(4, input.display(), e))?;
     let source = parent.join(name);
     let source_dir = Dir::open(&parent).map_err(|e| Error::io(4, parent.display(), e))?;
-    let material = collect(&source_dir, name, skill)?;
+    Ok((source, name, collect(&source_dir, name, skill)?))
+}
+
+fn import_with_target(
+    input: &Path,
+    kind: &str,
+    target: impl FnOnce() -> Result<super::authoring::Target>,
+) -> Result<(String, PathBuf)> {
+    let (folder, skill) = match kind {
+        "skill" => ("skills", true),
+        "instruction" | "instructions" => ("instructions", false),
+        _ => return Err(Error::invalid("--kind must be skill or instruction")),
+    };
+    let (source, name, material) = read_source(input, skill)?;
     let digest = store::digest(&serde_json::to_vec(&material.files)?);
     let relative = format!("{folder}/{name}");
-    let target = if resolve_name {
-        super::authoring::Target::resolve(into)?
-    } else {
-        super::authoring::Target::directory(into)
-    };
-    let (destination, expected_id) = target.for_import(|draft| {
+    let (destination, expected_id) = target()?.for_import(|draft| {
         let raw = fs::read(draft.join("hat.yaml")).map_err(|e| Error::io(4, "hat.yaml", e))?;
         let edit = manifest::append_asset(&raw, folder, &relative)?;
         if matches!(edit, manifest::ManifestEdit::Explicit)

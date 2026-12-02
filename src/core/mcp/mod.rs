@@ -407,7 +407,7 @@ pub(super) fn placed_config(
         .entry(std::path::Path::new(base_name(&placement.path)))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct Change {
     pub name: String,
     pub action: &'static str,

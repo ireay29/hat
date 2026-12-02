@@ -12,24 +12,24 @@ Hat is a CLI for switching between setups for Claude Code and Codex. A *hat* bun
 (
   hat_tmp=$(mktemp -d) || exit
   trap 'rm -rf "$hat_tmp"' EXIT
-  curl -fsSL https://raw.githubusercontent.com/ireay29/hat/v1.0.0/install.sh -o "$hat_tmp/install.sh" &&
+  curl -fsSL https://raw.githubusercontent.com/ireay29/hat/v1.0.1/install.sh -o "$hat_tmp/install.sh" &&
     sh "$hat_tmp/install.sh"
 )
 ```
 
-The [installer](https://github.com/ireay29/hat/blob/v1.0.0/install.sh) downloads the Hat v1.0.0 ZIP, verifies its SHA-256 checksum, and installs `hat` in `~/.local/bin`. If you already have an earlier version there, use the [upgrade steps](#upgrade-the-prebuilt-binary). Follow any PATH instructions the installer prints, then [try on your first hat](#quick-start).
+The [installer](https://github.com/ireay29/hat/blob/v1.0.1/install.sh) downloads the Hat v1.0.1 ZIP, verifies its SHA-256 checksum, and installs `hat` in `~/.local/bin`. If you already have an earlier version there, use the [upgrade steps](#upgrade-the-prebuilt-binary). Follow any PATH instructions the installer prints, then [try on your first hat](#quick-start).
 
 You can also build Hat from source on your Mac.
 
 ### Upgrade the prebuilt binary
 
-Use `--upgrade` to replace a binary from an earlier official Hat ZIP. The installer checks the existing executable against known release checksums and verifies the downloaded [release ZIP](https://github.com/ireay29/hat/releases/tag/v1.0.0). If you built Hat yourself or another program uses the same name, move that file aside first.
+Use `--upgrade` to replace a binary from an earlier official Hat ZIP. The installer checks the existing executable against known release checksums and verifies the downloaded [release ZIP](https://github.com/ireay29/hat/releases/tag/v1.0.1). If you built Hat yourself or another program uses the same name, move that file aside first.
 
 ```sh
 (
   hat_tmp=$(mktemp -d) || exit
   trap 'rm -rf "$hat_tmp"' EXIT
-  curl -fsSL https://raw.githubusercontent.com/ireay29/hat/v1.0.0/install.sh -o "$hat_tmp/install.sh" &&
+  curl -fsSL https://raw.githubusercontent.com/ireay29/hat/v1.0.1/install.sh -o "$hat_tmp/install.sh" &&
     sh "$hat_tmp/install.sh" --upgrade
 )
 ```
@@ -39,7 +39,7 @@ Use `--upgrade` to replace a binary from an earlier official Hat ZIP. The instal
 You'll need Git, a current stable Rust toolchain with Cargo, and the Xcode Command Line Tools on your Mac. From the directory where you want to keep the source, clone the release tag and build the executable.
 
 ```sh
-git clone --branch v1.0.0 --depth 1 https://github.com/ireay29/hat.git
+git clone --branch v1.0.1 --depth 1 https://github.com/ireay29/hat.git
 cd hat
 (
   set -eu
@@ -61,7 +61,7 @@ export PATH="$HOME/.local/bin:$PATH"
 hat --version
 ```
 
-You should see `hat 1.0.0`. If `~/.local/bin` isn't already on your PATH in new terminals, add the `export PATH` line above to your shell configuration (`~/.zshrc` for zsh).
+You should see `hat 1.0.1`. If `~/.local/bin` isn't already on your PATH in new terminals, add the `export PATH` line above to your shell configuration (`~/.zshrc` for zsh).
 
 ## Quick start
 
@@ -87,6 +87,16 @@ hat status
 ```
 
 Start a new Codex chat in that project to pick up the instructions. To take the hat off, run `hat off design` in the same project, then start another new chat.
+
+### Guided setup
+
+Run `hat` from a terminal in the project where you want to work. Use the arrow keys and Enter to create a hat, import a Markdown file or Skill, or apply a registered hat.
+
+- `hat create` asks for a name and creates an editable template. When your hat is ready, register it with `hat release NAME`.
+- When importing, type a path from the directory where you started Hat. Press Tab to complete a name or choose from several matches, then press Enter in the path field to continue. Select one of your hats or create a new one. After each import, you can finish or add another file to the same hat.
+- To apply a hat, review its version, the project path, the target apps, and the files Hat will change. Choose **Apply** to proceed. If the plan changes while you review it, Hat shows the updated plan for confirmation.
+
+Esc goes back and Ctrl+C exits. Imports already completed are saved. Without a terminal, `hat` displays help.
 
 ## Bring an existing harness into Hat
 
@@ -176,4 +186,4 @@ hat sync --from /path/to/share.json
 ## License
 
 Copyright (c) 2026 ireay29. Hat is licensed under the [MIT License](LICENSE).
-The release ZIP includes `LICENSE`, `THIRD-PARTY-NOTICES.txt`, and the Rust standard library’s `COPYRIGHT-library.html`. Quick install saves all three under `~/.local/share/hat/licenses/1.0.0/`.
+The release ZIP includes `LICENSE`, `THIRD-PARTY-NOTICES.txt`, and the Rust standard library’s `COPYRIGHT-library.html`. Quick install saves all three under `~/.local/share/hat/licenses/1.0.1/`.

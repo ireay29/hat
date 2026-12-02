@@ -4,7 +4,7 @@ use serde::Serialize;
 use super::{Error, RenderedInstruction, Result, Runtime, agents::AgentPin, mcp};
 use crate::adapters::{claude_code, codex};
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(into = "u32")]
 #[repr(u32)]
 pub(super) enum Renderer {

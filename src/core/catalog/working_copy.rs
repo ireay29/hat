@@ -219,13 +219,7 @@ impl WorkingFiles {
     }
 }
 
-pub(in crate::core) fn restore(
-    store: &Store,
-    id: &str,
-    path: &Path,
-    before_publish: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
-    let _read = store.conn.unchecked_transaction()?;
+fn restore_source(store: &Store, id: &str) -> Result<(ResolvedEntry, WorkingFiles)> {
     let entry = resolve_entry(
         store,
         id,
@@ -234,6 +228,26 @@ pub(in crate::core) fn restore(
     let files = WorkingFiles::load(store, &entry)?.ok_or_else(|| Error::invalid(format!(
         "this older registration of {}@{} only contains the combined instruction text", entry.hat.id, entry.hat.version
     )).with_action("Run 'hat install' once with the original hat directory to save its individual files, then retry by name."))?;
+    Ok((entry, files))
+}
+
+pub(in crate::core) fn can_restore(store: &Store, id: &str) -> Result<bool> {
+    match restore_source(store, id) {
+        Ok(_) => Ok(true),
+        // No eligible version or individual files for this registration.
+        Err(error) if error.code == 2 => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(in crate::core) fn restore(
+    store: &Store,
+    id: &str,
+    path: &Path,
+    before_publish: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let _read = store.conn.unchecked_transaction()?;
+    let (entry, files) = restore_source(store, id)?;
     let (files, links) = files.layout()?;
     let manifest_name = Path::new("hat.yaml");
     let manifest_path = links

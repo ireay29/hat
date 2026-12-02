@@ -19,7 +19,7 @@ pub(crate) enum Target {
         id: Option<String>,
     },
     Installed {
-        path: PathBuf,
+        root: PathBuf,
         id: String,
         store: Store,
     },
@@ -46,6 +46,14 @@ impl Target {
     }
 
     pub fn resolve(argument: &Path) -> Result<Self> {
+        Self::resolve_target(argument, true)
+    }
+
+    pub fn named(name: &str) -> Result<Self> {
+        Self::resolve_target(Path::new(name), false)
+    }
+
+    fn resolve_target(argument: &Path, allow_path: bool) -> Result<Self> {
         let explicit = || Self::directory(argument);
         let Some(name) = argument.to_str() else {
             return Ok(explicit());
@@ -55,17 +63,22 @@ impl Target {
         } else {
             format!("local/{name}")
         };
-        if catalog::validate_id(&qualified).is_err() {
-            return Ok(explicit());
+        if let Err(error) = catalog::validate_id(&qualified) {
+            return if allow_path {
+                Ok(explicit())
+            } else {
+                Err(error)
+            };
         }
         let store = Store::read(&store::data_dir()?)?;
         let mut ids = match &store {
             Some(store) => catalog::registered_ids(&store.conn)?,
             None => Default::default(),
         };
-        let exists = argument
-            .try_exists()
-            .map_err(|e| Error::io(4, argument.display(), e))?;
+        let exists = allow_path
+            && argument
+                .try_exists()
+                .map_err(|e| Error::io(4, argument.display(), e))?;
         let home = match store::user_home() {
             Ok(home) => home,
             Err(_)
@@ -78,14 +91,8 @@ impl Target {
             }
             Err(error) => return Err(error),
         };
-        // The home itself can be an OS alias, such as /var -> /private/var.
-        let home = match fs::canonicalize(&home) {
-            Ok(path) => path,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => home,
-            Err(e) => return Err(Error::io(4, home.display(), e)),
-        };
-        let root = home.join(".hat/my-hats");
-        let drafts = working_directories(&root, name)?;
+        let root = working_root(home)?;
+        let drafts = working_directories(&working_entries(&root)?, name)?;
         ids.extend(drafts.keys().cloned());
         if !ids
             .iter()
@@ -116,14 +123,8 @@ impl Target {
                 id: Some(id),
             });
         }
-        let short = root.join(catalog::short_name(&id));
-        let path = match fs::symlink_metadata(&short) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => short,
-            Ok(_) => root.join(id.replace('/', "+")),
-            Err(e) => return Err(Error::io(4, short.display(), e)),
-        };
         Ok(Self::Installed {
-            path,
+            root,
             id,
             store: store.expect("registered ID came from this store"),
         })
@@ -135,7 +136,8 @@ impl Target {
     ) -> Result<(PathBuf, Option<String>)> {
         match self {
             Self::Directory { path, id } => Ok((path, id)),
-            Self::Installed { path, id, store } => {
+            Self::Installed { root, id, store } => {
+                let path = restoration_path(&root, &id)?;
                 catalog::restore(&store, &id, &path, before_publish)?;
                 Ok((path, Some(id)))
             }
@@ -145,7 +147,8 @@ impl Target {
     pub fn personal_copy(name: &str) -> Result<(PathBuf, String)> {
         match Self::resolve(Path::new(name))? {
             Self::Directory { path, id: Some(id) } => Ok((path, id)),
-            Self::Installed { path, id, store } => {
+            Self::Installed { root, id, store } => {
+                let path = restoration_path(&root, &id)?;
                 catalog::restore(&store, &id, &path, |_| Ok(()))?;
                 Ok((path, id))
             }
@@ -165,7 +168,127 @@ impl Target {
     }
 }
 
-fn working_directories(root: &Path, requested: &str) -> Result<BTreeMap<String, PathBuf>> {
+fn working_root(home: PathBuf) -> Result<PathBuf> {
+    // The home itself can be an OS alias, such as /var -> /private/var.
+    let home = match fs::canonicalize(&home) {
+        Ok(path) => path,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => home,
+        Err(e) => return Err(Error::io(4, home.display(), e)),
+    };
+    Ok(home.join(".hat/my-hats"))
+}
+
+fn restoration_path(root: &Path, id: &str) -> Result<PathBuf> {
+    for path in [
+        root.join(catalog::short_name(id)),
+        root.join(id.replace('/', "+")),
+    ] {
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(Error::io(4, path.display(), e)),
+            Ok(_) => (),
+        }
+    }
+    Err(Error::conflict(format!(
+        "the working directories for {id} already exist"
+    )))
+}
+
+type WorkingEntries = BTreeMap<PathBuf, Result<Option<String>>>;
+
+fn working_entries(root: &Path) -> Result<WorkingEntries> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(Error::io(4, root.display(), e)),
+    };
+    let err = |e| Error::io(4, root.display(), e);
+    let mut paths = BTreeMap::new();
+    for entry in entries {
+        let entry = entry.map_err(err)?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| !name.starts_with('.'))
+        {
+            let path = entry.path();
+            let identity = working_identity(&path);
+            paths.insert(path, identity);
+        }
+    }
+    Ok(paths)
+}
+
+fn working_identity(path: &Path) -> Result<Option<String>> {
+    match bounded_entry(path, &path.join("hat.yaml")) {
+        Ok(Some(Entry::File(file))) => manifest_id(&file.bytes).map(Some),
+        Ok(Some(_)) => Err(Error::invalid("expected a regular hat.yaml")),
+        Err(error) => Err(Error::io(4, "hat.yaml", error)),
+        Ok(None) => Ok(None),
+    }
+}
+
+pub(crate) fn import_names() -> Result<BTreeSet<String>> {
+    let root = working_root(store::user_home()?)?;
+    let entries = working_entries(&root)?;
+    let store = Store::read(&store::data_dir()?)?;
+    let _snapshot = store
+        .as_ref()
+        .map(|s| s.conn.unchecked_transaction())
+        .transpose()?;
+    let mut ids = match &store {
+        Some(store) => catalog::registered_ids(&store.conn)?,
+        None => BTreeSet::new(),
+    };
+    ids.extend(
+        entries
+            .values()
+            .filter_map(|entry| entry.as_ref().ok()?.clone()),
+    );
+    let mut available = BTreeSet::new();
+    for id in ids {
+        // Use the same manifest checks and destination rules as a named import.
+        let Ok(drafts) = working_directories(&entries, &id) else {
+            continue;
+        };
+        if drafts.contains_key(&id) {
+            available.insert(id);
+        } else if let Some(store) = &store
+            && restoration_path(&root, &id).is_ok()
+            && catalog::can_restore(store, &id)?
+        {
+            available.insert(id);
+        }
+    }
+    Ok(available)
+}
+
+pub(super) fn check_new_draft_id(root: &Path, id: &str) -> Result<()> {
+    let entries = working_entries(root)?;
+    let drafts =
+        working_directories(&entries, id).map_err(|error| Error::conflict(error.message))?;
+    if let Some(path) = drafts.get(id) {
+        return Err(
+            Error::conflict(format!("{id} already exists in {}", path.display()))
+                .with_action("Use the existing draft or choose a different hat name."),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn check_unregistered_id(id: &str) -> Result<()> {
+    if let Some(store) = Store::read(&store::data_dir()?)?
+        && catalog::registered_ids(&store.conn)?.contains(id)
+    {
+        return Err(Error::conflict(format!("{id} already exists")));
+    }
+    Ok(())
+}
+
+fn working_directories(
+    entries: &WorkingEntries,
+    requested: &str,
+) -> Result<BTreeMap<String, PathBuf>> {
     let short = catalog::short_name(requested);
     let qualified = requested.contains('/');
     let conventional_id = requested.replace('/', "+");
@@ -176,39 +299,25 @@ fn working_directories(root: &Path, requested: &str) -> Result<BTreeMap<String, 
             catalog::short_name(id) == short
         }
     };
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(Error::io(4, root.display(), e)),
-    };
     let mut drafts = BTreeMap::new();
     let mut short_folder_error = None;
-    for entry in entries {
-        let entry = entry.map_err(|e| Error::io(4, root.display(), e))?;
-        let path = entry.path();
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if name.starts_with('.') {
-            continue;
-        }
+    for (path, identity) in entries {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("checked working directory name");
         let conventional = name == short
             || if qualified {
                 name == conventional_id
             } else {
                 name.rsplit_once('+').is_some_and(|(_, part)| part == short)
             };
-        let path_error = |error: Error| {
+        let path_error = |error: &Error| {
             Error::new(error.code, format!("{}: {}", path.display(), error.message))
                 .with_action("Correct the working directory or use an explicit directory path.")
         };
-        let identity = match bounded_entry(&path, &path.join("hat.yaml")) {
-            Ok(Some(Entry::File(f))) => manifest_id(&f.bytes),
-            Ok(Some(_)) => Err(Error::invalid("expected a regular hat.yaml")),
-            Err(e) => Err(Error::io(4, "hat.yaml", e)),
-            Ok(None) => continue,
-        };
         let id = match identity {
-            Ok(id) if matches(&id) => id,
+            Ok(Some(id)) if matches(id) => id,
             Err(error) if qualified && name == short => {
                 // A short folder can belong to any namespace. Prefer a verified ID.
                 short_folder_error = Some(path_error(error));
@@ -217,7 +326,7 @@ fn working_directories(root: &Path, requested: &str) -> Result<BTreeMap<String, 
             Err(error) if conventional => return Err(path_error(error)),
             _ => continue,
         };
-        if drafts.insert(id.clone(), path).is_some() {
+        if drafts.insert(id.clone(), path.clone()).is_some() {
             return Err(Error::conflict(format!(
                 "multiple working directories for {id}; use an explicit path"
             )));

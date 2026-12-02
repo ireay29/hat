@@ -62,9 +62,46 @@ pub fn use_hat(
     runtime: Option<&str>,
     dry_run: bool,
 ) -> Result<UseOutcome> {
+    use_with_mode(path, name, runtime, dry_run.into()).map_err(PlacementError::into_error)
+}
+
+pub(crate) enum PlacementError {
+    BeforeApply(Error),
+    Apply(Error),
+}
+
+impl From<Error> for PlacementError {
+    fn from(error: Error) -> Self {
+        Self::BeforeApply(error)
+    }
+}
+
+impl PlacementError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::BeforeApply(error) | Self::Apply(error) => error,
+        }
+    }
+}
+
+pub(crate) fn apply_reviewed_use(
+    path: &Path,
+    name: &str,
+    runtime: &str,
+    reviewed: &Plan,
+) -> std::result::Result<UseOutcome, PlacementError> {
+    use_with_mode(path, name, Some(runtime), PlacementMode::Review(reviewed))
+}
+
+fn use_with_mode(
+    path: &Path,
+    name: &str,
+    runtime: Option<&str>,
+    mode: PlacementMode<'_>,
+) -> std::result::Result<UseOutcome, PlacementError> {
     place_selection(
         path,
-        dry_run,
+        mode,
         operation::Kind::Use,
         || Error::invalid("no hats are installed; run 'hat install PATH' first"),
         |store, project, selection| {
@@ -91,7 +128,7 @@ pub fn update(path: &Path, version: &str, check: bool) -> Result<UseOutcome> {
         .map_err(|e| Error::invalid(format!("invalid --to version: {e}")))?;
     place_selection(
         path,
-        check,
+        check.into(),
         operation::Kind::Update,
         missing_selection,
         |store, project, previous| {
@@ -119,12 +156,13 @@ pub fn update(path: &Path, version: &str, check: bool) -> Result<UseOutcome> {
             )
         },
     )
+    .map_err(PlacementError::into_error)
 }
 
 pub fn clean(path: &Path, dry_run: bool) -> Result<UseOutcome> {
     place_selection(
         path,
-        dry_run,
+        dry_run.into(),
         operation::Kind::Clean,
         missing_selection,
         |store, project, previous| {
@@ -149,6 +187,7 @@ pub fn clean(path: &Path, dry_run: bool) -> Result<UseOutcome> {
             )
         },
     )
+    .map_err(PlacementError::into_error)
 }
 
 pub fn sync(path: &Path, dry_run: bool) -> Result<UseOutcome> {
@@ -167,7 +206,7 @@ fn sync_selection(
 ) -> Result<UseOutcome> {
     place_selection(
         path,
-        dry_run,
+        dry_run.into(),
         operation::Kind::Sync,
         || {
             shared
@@ -220,35 +259,49 @@ fn sync_selection(
             Ok(plan)
         },
     )
+    .map_err(PlacementError::into_error)
+}
+
+enum PlacementMode<'a> {
+    Preview,
+    Apply,
+    Review(&'a Plan),
+}
+
+impl From<bool> for PlacementMode<'_> {
+    fn from(dry_run: bool) -> Self {
+        if dry_run { Self::Preview } else { Self::Apply }
+    }
 }
 
 fn place_selection(
     path: &Path,
-    dry_run: bool,
+    mode: PlacementMode<'_>,
     kind: operation::Kind,
     no_store: impl FnOnce() -> Error,
     build_plan: impl FnOnce(&Store, &Project, Option<&Selection>) -> Result<Plan>,
-) -> Result<UseOutcome> {
+) -> std::result::Result<UseOutcome, PlacementError> {
     let project = Project::open(path)?;
     let directory = data_outside_project(&project)?;
-    if dry_run {
+    if matches!(mode, PlacementMode::Preview) {
         lock_preview(&project)?;
     } else {
         lock_project(&project)?;
     }
     let read = Store::read(&directory)?.ok_or_else(no_store)?;
-    let snapshot = read.conn.unchecked_transaction()?;
+    let snapshot = read.conn.unchecked_transaction().map_err(Error::from)?;
     check_pending(&read, &project)?;
     let (previous, _) = read.checked_state(&project.path)?;
     let plan = build_plan(&read, &project, previous.as_ref())?;
-    if dry_run || plan.exit_code() != 0 {
+    if matches!(mode, PlacementMode::Preview)
+        || plan.exit_code() != 0
+        || matches!(mode, PlacementMode::Review(shown) if shown != &plan)
+    {
         return Ok(UseOutcome::Plan(plan));
     }
     if plan.files.iter().all(|file| file.action == "keep")
         && let Some(selection) = previous.as_ref()
-        && selection.hats == plan.hats
-        && selection.render_version == u32::from(plan.renderer)
-        && !plan.version_requests_changed
+        && !plan.records_changed()
     {
         return Ok(UseOutcome::Applied {
             selection: selection.clone(),
@@ -257,11 +310,14 @@ fn place_selection(
             diagnostics: Vec::new(),
         });
     }
-    ensure_write_support(&project)?;
-    snapshot.commit()?;
+    ensure_write_support(&project).map_err(PlacementError::Apply)?;
+    snapshot
+        .commit()
+        .map_err(|error| PlacementError::Apply(error.into()))?;
     drop(read);
-    let mut store = Store::write(&directory)?;
-    let selection = operation::apply(&mut store, &project, &plan, previous.as_ref(), kind, None)?;
+    let mut store = Store::write(&directory).map_err(PlacementError::Apply)?;
+    let selection = operation::apply(&mut store, &project, &plan, previous.as_ref(), kind, None)
+        .map_err(PlacementError::Apply)?;
     Ok(UseOutcome::Applied {
         selection: selection.expect("the placement plan selects at least one hat"),
         changed: true,

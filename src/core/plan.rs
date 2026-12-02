@@ -241,14 +241,14 @@ impl Selection {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct InstructionSource {
     pub hat: String,
     pub version: String,
     pub path: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PreviousOutput {
     Absent,
@@ -269,7 +269,7 @@ pub enum PreviousOutput {
     Unavailable,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct PlannedFile {
     #[serde(skip)]
     pub mcp: Option<mcp::Ownership>,
@@ -308,20 +308,20 @@ impl PlannedFile {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct Issue {
     pub code: u8,
     pub path: String,
     pub reason: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct Diagnostic {
     pub path: String,
     pub reason: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct Plan {
     #[serde(rename = "render_version")]
     pub(super) renderer: Renderer,
@@ -340,9 +340,20 @@ pub struct Plan {
     pub parents: BTreeMap<String, Option<Id>>,
     #[serde(skip)]
     pub untouched: Vec<Placement>,
+    // Confirmation also compares information absent from the CLI's public preview.
+    #[serde(skip)]
+    project_id: Id,
+    #[serde(skip)]
+    previous_selection: Option<Box<Selection>>,
 }
 
 impl Plan {
+    pub(crate) fn records_changed(&self) -> bool {
+        self.previous_selection.as_ref().is_none_or(|previous| {
+            previous.hats != self.hats || previous.render_version != u32::from(self.renderer)
+        }) || self.version_requests_changed
+    }
+
     pub fn exit_code(&self) -> u8 {
         self.issues
             .iter()
@@ -555,6 +566,8 @@ pub(super) fn make_with_renderer(
         issues: Vec::new(),
         diagnostics: Vec::new(),
         parents: BTreeMap::new(),
+        project_id: project.id,
+        previous_selection: selection.cloned().map(Box::new),
     };
     if let Err(e) = project.check() {
         plan.issue(".", 3, e.to_string());
